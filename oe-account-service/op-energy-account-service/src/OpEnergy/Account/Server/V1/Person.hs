@@ -80,6 +80,8 @@ Person
   displayName AccountAPI.DisplayName
   role PersonRole default='user' -- what this account may do beyond acting for itself. Rows written before roles existed are users, as that is what they were. Assigned by hand in psql: UPDATE person SET role='moderator' WHERE display_name='...'
   balance Sats default=300000 -- sandbox wallet balance, in sats
+  freeSats Sats default=0 -- how much of 'balance' was given rather than paid in. Free sats can be staked, but never withdrawn, so a withdrawal may only spend 'balance' - 'freeSats'. Always <= balance
+  giftWonSats Sats default=0 -- how much of 'balance' was won while staking the gift. Real sats, which the gift produced, so they can be withdrawn, but only once the withdrawal limits are cleared: they are the way free sats turn into money. 'freeSats' + 'giftWonSats' is always <= balance
   bannedAt POSIXTime Maybe -- when this account was banned, Nothing while it is not. A ban is permanent: it is cleared by hand in psql or not at all
   -- metadata
   creationTime POSIXTime
@@ -172,6 +174,8 @@ modelApiPerson v = Person
   , personRole = User -- API-level Person does not carry a role
   , personBannedAt = Nothing -- nor whether it is banned
   , personBalance = Sats 0 -- API-level Person does not carry balance
+  , personFreeSats = Sats 0 -- nor how much of it was given
+  , personGiftWonSats = Sats 0 -- nor how much of it the gift won
   , personCreationTime = AccountAPI.creationTime v
   , personLastSeenTime = AccountAPI.lastSeenTime v
   , personLastUpdated = AccountAPI.lastUpdated v
@@ -201,6 +205,40 @@ encryptSecret key secret = do
   ct <- ClientSession.encryptIO key
     $! LBS.toStrict $! Aeson.encode secret
   return $! AccountAPI.EncryptedAccountSecret $! Text.decodeUtf8 ct
+
+-- | what an account may send over lightning: its balance less the sats it
+-- was given, which can be staked, and can be won and lost, but can never be
+-- withdrawn.
+--
+-- Guarded rather than subtracted outright: Sats is unsigned, so free sats
+-- above the balance -- which the ledger does not allow -- would wrap around
+-- into a very large number instead of nothing.
+--
+-- Example:
+--
+-- > withdrawableOf person -- balance 300500, free 300000 -> Sats 500
+withdrawableOf :: Person -> Sats
+withdrawableOf person
+  | personFreeSats person >= personBalance person = Sats 0
+  | otherwise = personBalance person - personFreeSats person
+
+-- | what an account may send without clearing any limit: its balance less
+-- the gift and less what the gift won.
+--
+-- Sats, which were paid in, and sats won on top of a stake of those, are
+-- the account's own money and leave whenever it asks. The gift can never
+-- leave, and what the gift won leaves only once the limits are cleared, so
+-- neither is counted here.
+--
+-- Example:
+--
+-- > ownOf person -- balance 450000, free 300000, gift won 50000 -> Sats 100000
+ownOf :: Person -> Sats
+ownOf person
+  | spoken >= personBalance person = Sats 0
+  | otherwise = personBalance person - spoken
+  where
+    spoken = personFreeSats person + personGiftWonSats person
 
 -- | decrypts an EncryptedAccountSecret back to the original AccountSecret.
 -- Returns Nothing if the ciphertext does not decrypt with this key.

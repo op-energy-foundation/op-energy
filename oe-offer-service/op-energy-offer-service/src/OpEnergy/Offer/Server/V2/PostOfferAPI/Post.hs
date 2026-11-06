@@ -36,6 +36,9 @@ import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
 import           OpEnergy.Offer.Server.V1.Offer
                  ( Offer(..), EntityField(..), offerInfoFromEntity
                  )
+import           Data.OpEnergy.Account.API.V2.BalanceAdjustResult
+                 ( BalanceAdjustResult(..)
+                 )
 import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.LiveEvent
                    ( broadcastWithBalances
@@ -74,7 +77,8 @@ post token PostOfferRequest{..} =
   when (blockRate <= 0) $
     throwE $ invalidRequest "blockRate must be positive"
 
-  (AccountV2.WhoAmIResult personUUIDV displayNameV _balance _role) <-
+  (AccountV2.WhoAmIResult personUUIDV displayNameV _balance _freeSats
+     _role) <-
     ExceptT $ AccountClient.verifyAccountToken token
 
   State{ currentUnconfirmedTip = currentUnconfirmedTipV } <- lift ask
@@ -91,7 +95,10 @@ post token PostOfferRequest{..} =
   withLiveEventOrderE $ do
     let totalStake = makerStakeSats * totalContracts
         takerStakeSatsV = C.totalPotSats - makerStakeSats
-    makerBalance <-
+    -- free sats are spent first, and the answer says which pocket paid, so
+    -- the offer can be refunded into the same one and the contracts it
+    -- creates can pay their winner in the kind their stake was made of
+    BalanceAdjustResult (Sats makerBalance) makerFundsKindV <-
       ExceptT $ AccountClient.deductBalance personUUIDV (Sats totalStake)
         Stake Nothing -- the offer has no id until it is inserted below
 
@@ -105,6 +112,7 @@ post token PostOfferRequest{..} =
           , offerValidTillBlock = validTillBlock
           , offerMakerStakeSats = makerStakeSats
           , offerTakerStakeSats = takerStakeSatsV
+          , offerFundsKind = makerFundsKindV
           , offerBlockRate = blockRate
           , offerTotalContracts = verifyNatural (fromIntegral totalContracts)
           , offerMatchedCount = verifyNatural 0
@@ -166,7 +174,7 @@ post token PostOfferRequest{..} =
           Right Nothing -> do
             ecredited <- lift
               $ AccountClient.creditBalance personUUIDV (Sats totalStake)
-                  Refund Nothing
+                  (Sats totalStake) makerFundsKindV Refund Nothing
             lift $ runLogging $ $(logError)
               ( "post: failed to persist offer row after staking "
               <> tshow totalStake

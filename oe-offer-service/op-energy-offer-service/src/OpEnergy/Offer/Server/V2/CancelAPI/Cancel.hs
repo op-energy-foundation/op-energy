@@ -83,7 +83,8 @@ cancel idText token =
   key <- exceptTMaybeT (invalidRequest "invalid offer id")
     $ return (offerKeyFromIDText idText)
 
-  (AccountV2.WhoAmIResult personUUIDV _displayName _balance _role) <-
+  (AccountV2.WhoAmIResult personUUIDV _displayName _balance _freeSats
+     _role) <-
     ExceptT $ AccountClient.verifyAccountToken token
 
   -- balances and offers change from here on: in withLiveEventOrder, so the
@@ -93,10 +94,12 @@ cancel idText token =
     (updatedVal, unfilled, refundAmount) <-
       closeForCancel key personUUIDV now
 
-    -- refund unfilled stake
+    -- refund unfilled stake, into the pocket which paid for it: a stake,
+    -- which the gift paid for, is the gift's again
     ecredited <- lift
-      $ AccountClient.creditBalance personUUIDV (Sats refundAmount) Refund
-          (Just (offerReference key))
+      $ AccountClient.creditBalance personUUIDV (Sats refundAmount)
+        (Sats refundAmount) (offerFundsKind updatedVal) Refund
+        (Just (offerReference key))
 
     -- the offer is closed whether or not its refund went through, so its new
     -- state is published before the error of a failed refund: a connection

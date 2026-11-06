@@ -54,7 +54,6 @@ import           OpEnergy.Offer.Server.V1.Class
                  )
 import           OpEnergy.Offer.Server.V1.Config (Config(..))
 import           OpEnergy.Offer.Server.V1.Offer
-import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.PlatformStats
                  ( addCollectedFeeTx
                  , removeCollectedFeeTx
@@ -235,10 +234,20 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
   let winnerSide = if actualMtpEpoch < contractMtpCutoffEpoch
         then Before
         else After
-      winnerUUID = if winnerSide == contractMakerSide
-        then contractMakerUUID
-        else contractTakerUUID
+      (winnerUUID, loserUUID, winnerStakeSats, winnerFundsKind) =
+        if winnerSide == contractMakerSide
+          then ( contractMakerUUID, contractTakerUUID, contractMakerStakeSats
+               , contractMakerFundsKind )
+          else ( contractTakerUUID, contractMakerUUID, contractTakerStakeSats
+               , contractTakerFundsKind )
       payoutSats = potSats - platformFeeSats
+      -- the winner gets their own stake back in the pocket they staked it
+      -- from, and the profit on top of it in the pocket that one wins
+      -- into: the gift wins into what the gift won, which has limits to
+      -- clear before it can be sent, and an account's own money wins into
+      -- its own money, which has none. So nothing turns a gift into
+      -- somebody's own money except clearing those limits
+      stakeOfPayout = Sats (min winnerStakeSats payoutSats)
   -- the contract and the winner's balance change from here on: in
   -- withLiveEventOrder, so the change's events are published in order
   (settled, creditLanded) <- withLiveEventOrderE $ do
@@ -263,8 +272,13 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
     if not settled
       then return (False, False)
       else do
+        -- the winner's own stake goes back to the pocket it was staked
+        -- from, and the profit on top of it into the pocket, which that
+        -- one wins into. The loser is named so the account service can
+        -- count how many different accounts a winner has won against
         ecredited <- lift
-          $ AccountClient.creditBalance winnerUUID (Sats payoutSats) Winnings
+          $ AccountClient.creditWinnings winnerUUID (Sats payoutSats)
+              stakeOfPayout winnerFundsKind loserUUID
               (Just (contractReference contractId))
         case ecredited of
           -- the account service has credited nothing and can credit it

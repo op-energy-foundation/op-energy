@@ -37,6 +37,7 @@ module OpEnergy.Error
   , telegramMessageNotDeletable
   , telegramMessageNotMirrored
   , telegramNotConfigured
+  , tooManyFreeSatsContractsWithSameAccount
   ) where
 
 import           Data.Text(Text)
@@ -67,6 +68,7 @@ data BadRequestError
   | NotAModerator
   | TelegramMessageNotDeletable
   | TelegramMessageNotMirrored
+  | TooManyFreeSatsContractsWithSameAccount
 instance Show BadRequestError where
   show AuthenticationFailure = "authentication failure"
   show (InvalidRequest reason) = Text.unpack reason
@@ -85,6 +87,9 @@ instance Show BadRequestError where
   show TelegramMessageNotMirrored =
     "this chat is not showing that message, so there is nothing here to\
     \ remove"
+  show TooManyFreeSatsContractsWithSameAccount =
+    "these two accounts have already shared as many contracts as free\
+    \ sats may be staked between them for now"
 
 data InternalError
   = Unspecified Text
@@ -201,6 +206,9 @@ offerChanged :: CallstackError
 offerChanged = CallstackError "" $! BadRequest OfferChanged
 cannotAcceptOwnOffer :: CallstackError
 cannotAcceptOwnOffer = CallstackError "" $! BadRequest CannotAcceptOwnOffer
+tooManyFreeSatsContractsWithSameAccount :: CallstackError
+tooManyFreeSatsContractsWithSameAccount =
+  CallstackError "" $! BadRequest TooManyFreeSatsContractsWithSameAccount
 
 -- | converts Error into printable version
 errorToServerError :: Error -> (ServerError, Text)
@@ -219,6 +227,8 @@ errorToServerError (BadRequest NotAModerator) = (err403, tshow NotAModerator)
 -- the group, and the feed still shows it for that reason
 errorToServerError (BadRequest TelegramMessageNotDeletable) =
   (err409, tshow TelegramMessageNotDeletable)
+errorToServerError (BadRequest TooManyFreeSatsContractsWithSameAccount) =
+  (err403, tshow TooManyFreeSatsContractsWithSameAccount)
 errorToServerError (BadRequest specificError) = (err400, tshow specificError)
 errorToServerError (Internal specificError) = (err500, tshow specificError)
 errorToServerError (AccountServiceUnavailable reason) = (err502, "account service unavailable: " <> reason)

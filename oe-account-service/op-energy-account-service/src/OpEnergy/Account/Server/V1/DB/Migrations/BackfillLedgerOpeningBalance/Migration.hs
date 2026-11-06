@@ -19,6 +19,9 @@ import           Database.Persist.Sql (SqlBackend, rawExecute)
 
 import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
 
+import           Data.OpEnergy.Account.API.V2.FundsKind
+                 ( FundsKind(..)
+                 )
 import           OpEnergy.Account.Server.V1.Config (Config)
 import           OpEnergy.Account.Server.V1.LedgerEntry (LedgerDirection(..))
 
@@ -41,13 +44,18 @@ migration
 migration _config =
   rawExecute
     ( "INSERT INTO ledger_entry"
-   <> " (person_id, direction, amount_sats, reason, balance_after"
-   <> " , reference, created_at)"
-   <> " SELECT p.id, ?, p.balance, ?, p.balance, NULL, p.creation_time"
+   <> " (person_id, direction, amount_sats, funds_kind, reason"
+   <> " , balance_after, reference, counterparty, created_at)"
+   <> " SELECT p.id, ?, p.balance, ?, ?, p.balance, NULL, NULL"
+   <> " , p.creation_time"
    <> " FROM person p"
    <> " WHERE NOT EXISTS"
    <> " (SELECT 1 FROM ledger_entry l WHERE l.person_id = p.id)"
     )
     [ toPersistValue Credit
+    -- real, as that is what a balance was before the pockets existed.
+    -- MarkOpeningBalanceFree, which runs after this one, is what turns the
+    -- grant these rows explain into free sats
+    , toPersistValue RealSats
     , toPersistValue OpeningBalance
     ]
