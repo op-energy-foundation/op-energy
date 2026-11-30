@@ -21,6 +21,7 @@ import           Control.Monad.IO.Class(MonadIO, liftIO)
 import           Prometheus(MonadMonitor)
 import           Control.Monad.Logger(logError)
 import           Data.Text(Text)
+import qualified Data.Text as Text
 import           Data.Time.Clock(UTCTime)
 import           Data.Word(Word64)
 
@@ -30,6 +31,12 @@ import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import qualified Data.OpEnergy.Account.API.V2.WhoAmIResult as AccountV2
 import           Data.OpEnergy.API.V1.Natural(fromNatural, verifyNatural)
+import           Data.OpEnergy.Account.API.V2.NotificationKind
+                 ( NotificationKind(..)
+                 )
+import           Data.OpEnergy.Account.API.V2.NotificationText
+                 ( groupedNumber
+                 )
 import           Data.OpEnergy.Offer.API.V1.OfferID(OfferID(..))
 import           Data.OpEnergy.Offer.API.V1.OfferInfo(OfferInfo)
 import           Data.OpEnergy.Offer.API.V1.OfferStatus(OfferStatus(..))
@@ -48,6 +55,8 @@ import           OpEnergy.Offer.Server.V1.LiveEvent
                    ( LiveEvent(..)
                    , changedBalance
                    )
+import qualified OpEnergy.Offer.Server.V1.NotificationClient
+                   as NotificationClient
 import           OpEnergy.Offer.Server.V1.WebSocketService
                    ( publishLiveEvent
                    , withLiveEventOrderE
@@ -79,9 +88,9 @@ cancel idText token =
 
   -- balances and offers change from here on: in withLiveEventOrder, so the
   -- change's events are published in the order of the changes
-  withLiveEventOrderE $ do
+  (offerInfo, unfilled, refundAmount, ecredited) <- withLiveEventOrderE $ do
     now <- getCurrentTimeDB
-    (updatedVal, refundAmount) <-
+    (updatedVal, unfilled, refundAmount) <-
       closeForCancel key personUUIDV now cancelAttempts
 
     -- refund unfilled stake, into the pocket which paid for it: a stake,
@@ -102,7 +111,16 @@ cancel idText token =
     lift $ publishLiveEvent $! LiveEvent
       (LiveMessageOfferChanged offerInfo)
       (changedBalance personUUIDV ecredited)
-    return $! offerInfo
+    return $! (offerInfo, unfilled, refundAmount, ecredited)
+
+  -- told after the offer is closed and its event is published, and
+  -- outside the order lock: that lock is one MVar for the whole service,
+  -- and a notification is a call to the account service, so holding it
+  -- across one would stop every other change here for as long as that
+  -- call takes -- a whole HTTP timeout, where the account service is
+  -- unreachable
+  lift $ notifyCancelled personUUIDV key unfilled (Sats refundAmount) ecredited
+  return $! offerInfo
 
 -- | how many times cancel reads the offer again, when a concurrent accept has
 -- changed its matchedCount between the read and the update
@@ -114,14 +132,19 @@ cancelAttempts = 3
 -- neither the expiry sweep nor an accept has changed the offer since it was
 -- read, so the refund is never paid twice and never covers a matched slot.
 -- If the offer is still open, it is read again, up to the given amount of
--- attempts. Returns the closed offer and the refund due to its creator.
+-- attempts. Returns the closed offer, how many of its contracts were
+-- never taken, and the refund due to its creator for them.
+--
+-- The count goes back with it because the offer it returns no longer
+-- holds it: a partial cancel writes totalContracts down to what was
+-- matched, so subtracting afterwards gives nothing every time.
 closeForCancel
   :: (MonadIO m, MonadMonitor m)
   => OfferId
   -> AccountAPI.UUID AccountAPI.Person
   -> UTCTime
   -> Int
-  -> ExceptT CallstackError (AppT m) (Offer, Word64)
+  -> ExceptT CallstackError (AppT m) (Offer, Int, Word64)
 closeForCancel key personUUIDV now attemptsLeft = do
   State{ offerDBPool = pool } <- lift ask
   offerVal <- exceptTMaybeT offerNotFound
@@ -156,7 +179,36 @@ closeForCancel key personUUIDV now attemptsLeft = do
     ]
     updates
   if updated == 1
-    then return (updatedVal, refundAmount)
+    then return (updatedVal, unfilled, refundAmount)
     else do
       when (attemptsLeft <= 1) $ throwE offerNotOpen
       closeForCancel key personUUIDV now (attemptsLeft - 1)
+
+
+-- | tells an offer's creator that they cancelled it and what came back.
+--
+-- Only when the refund landed. A refund, which failed, is already logged
+-- for reconciliation above, and telling the account that sats were
+-- returned when they were not is worse than not telling it at all -- the
+-- offer leaves their list either way
+notifyCancelled
+  :: MonadIO m
+  => AccountAPI.UUID AccountAPI.Person
+  -> Key Offer
+  -> Int -- ^ contracts of it, which were never taken
+  -> Sats
+  -> Either e Sats
+  -> AppT m ()
+notifyCancelled person key unfilled (Sats refunded) ecredited =
+  NotificationClient.whenCredited ecredited
+    $ NotificationClient.notifyAboutOffer person key OfferCancelled
+        "Offer cancelled"
+        ( Text.concat
+          [ "Offer ", offerLabel key
+          , " cancelled. "
+          , Text.pack (show unfilled)
+          , " unmatched contract(s) refunded (+"
+          , groupedNumber refunded
+          , " sats)."
+          ]
+        )

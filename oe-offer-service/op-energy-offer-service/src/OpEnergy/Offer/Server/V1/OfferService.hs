@@ -80,12 +80,16 @@ closeOfferIfOpenTx offerId newStatus now = do
 -- treated as "not closed", so the caller can retry later. Returns the closed
 -- offer with the result of the refund: the creator's new balance, or the
 -- (already logged) error.
+-- Returns the closed offer, the refund it was due, and the result of
+-- paying it: the creator's new balance, or the (already logged) error.
+-- The two amounts differ -- the middle one is what came back, the last
+-- is what the account then held
 refundAndCloseOffer
   :: (MonadIO m, MonadMonitor m)
   => OfferId
   -> OfferStatus
   -> UTCTime
-  -> AppT m (Maybe (Offer, Either CallstackError Sats))
+  -> AppT m (Maybe (Offer, Sats, Either CallstackError Sats))
 refundAndCloseOffer offerId newStatus now = do
   mClosed <- join <$> withDBTransaction "closeOfferIfOpenTx"
     (closeOfferIfOpenTx offerId newStatus now)
@@ -107,4 +111,7 @@ refundAndCloseOffer offerId newStatus now = do
           <> " sats was NOT refunded -- "
           <> "creditBalance failed, needs manual reconciliation: " <> describeError err
           )
-      return $! Just (offerVal, ecredited)
+      -- the refund is returned beside the offer, as the caller tells the
+      -- account how much came back and working the figure out a second
+      -- time would let the message drift from the money
+      return $! Just (offerVal, Sats refundAmount, ecredited)

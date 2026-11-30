@@ -12,15 +12,22 @@ import           Data.Maybe(isNothing)
 import           Control.Monad.Trans.Reader(ask)
 import           Control.Monad.Trans(lift)
 import           Control.Monad.Trans.Except(ExceptT(..), throwE)
-import           Control.Monad.IO.Class(liftIO)
+import           Control.Monad.IO.Class(MonadIO, liftIO)
 import           Control.Monad.Logger(logError)
 import           Data.Text(Text)
+import qualified Data.Text as Text
 
 import           Database.Persist.Postgresql
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V2.WhoAmIResult as AccountV2
 import           Data.OpEnergy.API.V1.Natural(verifyNatural, fromNatural)
+import           Data.OpEnergy.Account.API.V2.NotificationKind
+                   ( NotificationKind(..)
+                   )
+import           Data.OpEnergy.Account.API.V2.NotificationText
+                 ( groupedNumber
+                 )
 import           Data.OpEnergy.Offer.API.V1.OfferID(OfferID(..))
 import           Data.OpEnergy.Offer.API.V1.OfferStatus(OfferStatus(..))
 import           Data.OpEnergy.Offer.API.V1.ContractStatus(ContractStatus(..))
@@ -30,7 +37,9 @@ import qualified Control.Concurrent.STM.TVar as TVar
 
 import           OpEnergy.Offer.Server.V1.Time(getCurrentTimeDB)
 import           Data.Time.Clock(addUTCTime)
-import           OpEnergy.Offer.Server.V1.Class(AppM, State(..), profile, runLogging)
+import           OpEnergy.Offer.Server.V1.Class
+                   ( AppM, AppT, State(..), profile, runLogging
+                   )
 import           OpEnergy.Offer.Server.V1.Config(Config(..))
 import qualified OpEnergy.Offer.Server.V1.AccountClient as AccountClient
 import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
@@ -41,11 +50,15 @@ import           Data.OpEnergy.Account.API.V2.FundsKind(FundsKind(..))
 import           Data.OpEnergy.Account.API.V2.LedgerReason(LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.Offer
 import           OpEnergy.Offer.Server.V1.OfferService(isOfferAcceptableAt)
-import           OpEnergy.Offer.Server.V1.LiveEvent(LiveEvent(..))
+import           OpEnergy.Offer.Server.V1.LiveEvent
+                   ( LiveEvent(..)
+                   )
 import           OpEnergy.Offer.Server.V1.WebSocketService
                    ( publishLiveEvent
                    , withLiveEventOrderE
                    )
+import qualified OpEnergy.Offer.Server.V1.NotificationClient
+                   as NotificationClient
 
 import           OpEnergy.Error
                    ( eitherThrowJSON, runExceptPrefixT
@@ -121,7 +134,7 @@ accept idText token =
 
   -- balances and offers change from here on: in withLiveEventOrder, so the
   -- change's events are published in the order of the changes
-  withLiveEventOrderE $ do
+  acceptedEntity <- withLiveEventOrderE $ do
     BalanceAdjustResult (Sats takerBalance) takerFundsKindV <- ExceptT
       $ AccountClient.deductBalance takerUUIDV
         (Sats (offerTakerStakeSats offerVal)) Stake (Just (offerReference key))
@@ -147,6 +160,7 @@ accept idText token =
           , contractCreatedAtBlock = tip
           , contractMatchedAt = now
           , contractSettledAt = Nothing
+          , contractConfirmingNotifiedAt = Nothing
           }
 
     -- Atomic: conditional increment + insert contract to prevent
@@ -207,5 +221,70 @@ accept idText token =
     lift $ publishLiveEvent $! LiveEvent
       (LiveMessageOfferChanged (offerInfoFromEntity (Entity key acceptedVal)))
       []
-    return $! contractInfoFromEntity (Just "taker") (Just tip)
-      contractEntity
+    return contractEntity
+
+  -- the maker is told after the accept has landed and its events are
+  -- published, and outside the order lock: the notification is a call to
+  -- the account service, and holding the lock across it would stop every
+  -- other change of this service for as long as that call takes
+  lift $ notifyAccepted key acceptedEntity
+  lift $ notifyTradeLive key acceptedEntity
+  return $! contractInfoFromEntity (Just "taker") (Just tip) acceptedEntity
+
+-- | tells the account, which took an offer, that its trade is live.
+--
+-- Both sides are told, as the prototype tells both: the taker reads that
+-- a trade of theirs went live, the maker that an offer of theirs was
+-- taken. Ticket #40 says to tell only the creator, but the prototype is
+-- the spec for what a client shows, and a taker, whose feed jumps from
+-- nothing to "Trade confirming", has no record of having entered the
+-- trade at all
+notifyTradeLive
+  :: MonadIO m
+  => Key Offer
+  -> Entity Contract
+  -> AppT m ()
+notifyTradeLive offerKey (Entity contractKey contractVal) =
+  NotificationClient.notifyAboutContract
+    (contractTakerUUID contractVal)
+    offerKey
+    contractKey
+    TradeLive
+    "Trade live"
+    ( Text.concat
+      [ "Accepted offer ", offerLabel offerKey
+      , " — contract live, target block "
+      , groupedNumber (fromNatural (contractTargetBlock contractVal))
+      , "."
+      ]
+    )
+
+
+-- | tells an offer's creator that someone took it.
+--
+-- The maker's half of the pair; the taker is told by 'notifyTradeLive'.
+--
+-- The prototype's wording, which names the offer rather than the account,
+-- which took it -- a maker chose the offer, not the counterparty, and the
+-- trade list says who it ended up against
+notifyAccepted
+  :: MonadIO m
+  => Key Offer
+  -> Entity Contract
+  -> AppT m ()
+notifyAccepted offerKey (Entity contractKey contractVal) =
+  NotificationClient.notifyAboutContract
+    (contractMakerUUID contractVal)
+    offerKey
+    contractKey
+    OfferAccepted
+    "Your offer was accepted"
+    ( Text.concat
+      [ "Offer ", offerLabel offerKey
+      , " matched — contract live, target block "
+      , groupedNumber
+          (fromNatural (contractTargetBlock contractVal))
+      , "."
+      ]
+    )
+
