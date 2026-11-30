@@ -9,7 +9,7 @@
  -}
 {-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE TemplateHaskell            #-}
-module OpEnergy.Account.Server.V2.NotificationAPI.CreateNotification
+module OpEnergy.Account.Server.V2.InternalNotificationAPI.CreateNotification
   ( createNotificationHandler
   , createNotification
   ) where
@@ -84,15 +84,16 @@ createNotification secret request =
   ExceptT $ liftIO $ flip runSqlPersistMPool pool $ runExceptT $ do
     (Entity key _) <- exceptTMaybeT accountNotFound
       $ selectFirst [ PersonUuid ==. modelUUID ] []
-    lift $ insert_ $ Notification
-      { notificationPersonId = key
-      , notificationUuid = notificationUUID
-      , notificationKind = kind request
-      , notificationTitle = title request
-      , notificationBody = body request
-      , notificationLink = link request
-      , notificationReference = reference request
-      , notificationReadAt = Nothing
-      , notificationCreatedAt = now
-      }
+    let row = Notification
+          { notificationPersonId = key
+          , notificationUuid = notificationUUID
+          , notificationKind = kind request
+          , notificationTitle = title request
+          , notificationBody = body request
+          , notificationLink = link request
+          , notificationReference = reference request
+          , notificationReadAt = Nothing
+          , notificationCreatedAt = now
+          }
+    lift $ insert_ row
     return $! CreateNotificationResult notificationUUID

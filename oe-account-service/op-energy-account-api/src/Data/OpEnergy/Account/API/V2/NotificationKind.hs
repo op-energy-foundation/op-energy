@@ -44,6 +44,12 @@ data NotificationKind
   | OfferExpired
     -- ^ this account's offer reached its last block unmatched, and the
     -- stake of what was never taken was returned
+  | OfferCancelled
+    -- ^ this account cancelled its own offer, and the stake of what had
+    -- not been taken was returned
+  | TradeLive
+    -- ^ this account took someone's offer, which made a contract. The
+    -- maker is told separately, as 'OfferAccepted'
   | OfferConfirming
     -- ^ the target block of a contract, which this account made by
     -- posting the offer, has been mined
@@ -56,6 +62,8 @@ data NotificationKind
   | TradeSettled
     -- ^ a contract, which this account took, has settled. Won or lost:
     -- the title says which
+  | WalletFunded
+    -- ^ sats arrived in this account's wallet
   deriving (Show, Eq, Ord, Generic, Typeable, Enum, Bounded)
 
 -- | lowercase serialisation, so the stored value stays readable in psql
@@ -64,19 +72,25 @@ notificationKindToText :: NotificationKind -> Text
 notificationKindToText System          = "system"
 notificationKindToText OfferAccepted   = "offer_accepted"
 notificationKindToText OfferExpired    = "offer_expired"
+notificationKindToText OfferCancelled  = "offer_cancelled"
+notificationKindToText TradeLive       = "trade_live"
 notificationKindToText OfferConfirming = "offer_confirming"
 notificationKindToText TradeConfirming = "trade_confirming"
 notificationKindToText OfferSettled    = "offer_settled"
 notificationKindToText TradeSettled    = "trade_settled"
+notificationKindToText WalletFunded    = "wallet_funded"
 
 notificationKindFromText :: Text -> Either Text NotificationKind
 notificationKindFromText "system"           = Right System
 notificationKindFromText "offer_accepted"   = Right OfferAccepted
 notificationKindFromText "offer_expired"    = Right OfferExpired
+notificationKindFromText "offer_cancelled"  = Right OfferCancelled
+notificationKindFromText "trade_live"       = Right TradeLive
 notificationKindFromText "offer_confirming" = Right OfferConfirming
 notificationKindFromText "trade_confirming" = Right TradeConfirming
 notificationKindFromText "offer_settled"    = Right OfferSettled
 notificationKindFromText "trade_settled"    = Right TradeSettled
+notificationKindFromText "wallet_funded"    = Right WalletFunded
 notificationKindFromText other              =
   Left $ "NotificationKind: unknown kind: " <> other
 

@@ -2,7 +2,6 @@
  -}
 {-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE TypeOperators              #-}
-{-# LANGUAGE DuplicateRecordFields      #-}
 module OpEnergy.Account.Server.V2.NotificationAPI
   ( handlers
   )where

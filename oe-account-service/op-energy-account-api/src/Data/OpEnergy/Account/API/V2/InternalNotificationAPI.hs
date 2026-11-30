@@ -5,7 +5,6 @@
  - -- the same arrangement the internal balance endpoints use.
  -}
 {-# LANGUAGE DataKinds                  #-}
-{-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE TypeOperators              #-}
 module Data.OpEnergy.Account.API.V2.InternalNotificationAPI
   ( InternalNotificationAPI

@@ -30,8 +30,6 @@
 module OpEnergy.Account.Server.V1.Notification
   ( Notification(..)
   , NotificationId
-  , EntityField(..)
-  , Unique(..)
   , migrateNotification
   , notificationsPageTx
   , unreadCountTx
@@ -40,6 +38,7 @@ module OpEnergy.Account.Server.V1.Notification
   , clearAllTx
   , notificationExistsTx
   , notificationInfoFrom
+  , notificationInfoFromRow
   ) where
 
 import           Control.Monad.IO.Class (MonadIO)
@@ -118,25 +117,21 @@ notificationsPageTx
   -> Maybe (UUID NotificationInfo)
   -> Int
   -> ReaderT SqlBackend m ([Entity Notification], Bool)
-notificationsPageTx key mbefore limit = do
-  mcursor <- case mbefore of
-    Nothing -> return (Just Nothing)
-    Just before -> do
-      mrow <- selectFirst
-        [ NotificationPersonId ==. key
-        , NotificationUuid ==. before
-        ]
-        []
-      return $ case mrow of
-        Nothing -> Nothing
-        Just (Entity cursorKey _) -> Just (Just cursorKey)
-  case mcursor of
-    Nothing -> return ([], False)
-    Just mcursorKey -> do
+notificationsPageTx key mbefore limit = case mbefore of
+  Nothing -> page []
+  Just before -> do
+    mrow <- selectFirst
+      [ NotificationPersonId ==. key
+      , NotificationUuid ==. before
+      ]
+      []
+    case mrow of
+      Nothing -> return ([], False)
+      Just (Entity cursorKey _) -> page [ NotificationId <. cursorKey ]
+  where
+    page olderThan = do
       rows <- selectList
-        ( [ NotificationPersonId ==. key ]
-          ++ maybe [] (\cursorKey -> [ NotificationId <. cursorKey ]) mcursorKey
-        )
+        ( [ NotificationPersonId ==. key ] ++ olderThan )
         [ Desc NotificationId
         , LimitTo (limit + 1)
         ]
@@ -222,7 +217,12 @@ clearAllTx key = deleteWhere [ NotificationPersonId ==. key ]
 
 -- | Model -> API glue: a client is given the row's uuid and never its key
 notificationInfoFrom :: Entity Notification -> NotificationInfo
-notificationInfoFrom (Entity _ row) = NotificationInfo
+notificationInfoFrom = notificationInfoFromRow . entityVal
+
+-- | the same, for a row, which was just written and whose key nothing
+-- needs: the uuid a client names it by is on the row itself
+notificationInfoFromRow :: Notification -> NotificationInfo
+notificationInfoFromRow row = NotificationInfo
   { uuid = notificationUuid row
   , kind = notificationKind row
   , title = notificationTitle row

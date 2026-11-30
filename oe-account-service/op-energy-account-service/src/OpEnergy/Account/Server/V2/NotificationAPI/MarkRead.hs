@@ -76,7 +76,7 @@ markRead token notificationUUID =
   (Entity key _) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
   now <- fmap utcTimeToPOSIXSeconds (liftIO getCurrentTime)
-  (marked, exists, unread) <- exceptTMaybeT dbQueryError
+  (exists, unread) <- exceptTMaybeT dbQueryError
     $ withDBTransaction "" $ do
       markedV <- markReadTx key notificationUUID now
       -- only worth asking when nothing was marked: then it is either a
@@ -86,6 +86,6 @@ markRead token notificationUUID =
         then return True
         else notificationExistsTx key notificationUUID
       unreadV <- unreadCountTx key
-      return (markedV, existsV, unreadV)
-  unless (marked || exists) $ throwE notificationNotFound
+      return (existsV, unreadV)
+  unless exists $ throwE notificationNotFound
   return $! UnreadCountResult unread

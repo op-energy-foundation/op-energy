@@ -19,7 +19,7 @@ import           Data.OpEnergy.Account.API.V2.InternalNotificationAPI
                  )
 import           OpEnergy.Account.Server.V1.Class (AppM, AppT)
 
-import qualified OpEnergy.Account.Server.V2.NotificationAPI.CreateNotification
+import qualified OpEnergy.Account.Server.V2.InternalNotificationAPI.CreateNotification
                  as CreateNotification
 
 handlers :: ServerT InternalNotificationAPI (AppT Handler)

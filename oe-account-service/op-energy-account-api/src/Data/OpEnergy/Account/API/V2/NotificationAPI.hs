@@ -8,7 +8,6 @@
  -}
 {-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE TypeOperators              #-}
-{-# LANGUAGE DuplicateRecordFields      #-}
 module Data.OpEnergy.Account.API.V2.NotificationAPI
   ( NotificationAPI
   , NotificationAuth
@@ -101,12 +100,7 @@ type MarkAllReadAPI
                    \read, and returns the unread count left, which is 0."
     :> Put '[JSON] UnreadCountResult
 
--- | everything served under /api/v2/account/notifications.
---
--- The two named routes come before the one, which captures an identifier:
--- servant tries them in the order they are written, so a capture placed
--- first would take \"unread-count\" for an identifier and answer that no
--- such notification exists
+-- | everything served under /api/v2/account/notifications
 type NotificationAPI
   = GetNotificationsAPI
   :<|> ClearAllAPI
