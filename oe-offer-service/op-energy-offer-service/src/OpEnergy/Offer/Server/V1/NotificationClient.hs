@@ -39,9 +39,15 @@ import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Data.OpEnergy.Account.API.V2.CreateNotificationRequest
                  ( CreateNotificationRequest(..)
                  )
+import           Data.OpEnergy.Account.API.V2.NotificationInfo
+                 ( NotificationInfo
+                 )
 import           Data.OpEnergy.Account.API.V2.NotificationKind
                  ( NotificationKind
                  , notificationKindToText
+                 )
+import           Data.OpEnergy.Account.API.V2.CreateNotificationResult
+                 ( CreateNotificationResult(..)
                  )
 import qualified Data.OpEnergy.Account.Client as Client
 
@@ -52,9 +58,13 @@ import           OpEnergy.Offer.Server.V1.Config
                  ( configAccountServiceURL
                  , configInternalServiceSharedSecret
                  )
+import           OpEnergy.Offer.Server.V1.LiveEvent (notificationFor)
 import           OpEnergy.Offer.Server.V1.Offer
                  ( ContractId, OfferId
                  , contractReference, offerLink, offerReference
+                 )
+import           OpEnergy.Offer.Server.V1.WebSocketService
+                 ( publishLiveEvent
                  )
 
 -- | tells the given account that something has happened, and carries on
@@ -93,9 +103,13 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
   eresult <- liftIO $! E.handle onConnectException $ do
     eclientResult <- Client.withClientEither url
       (Client.createNotification secret request)
-    return $! either (Left . Text.pack . show) (const (Right ())) eclientResult
+    return $! either (Left . Text.pack . show) (Right . notification)
+      eclientResult
   case eresult of
-    Right () -> return ()
+    -- announced on this service's websocket as well as written, so a
+    -- client, which is connected, is shown it at once rather than at its
+    -- next poll. The row announced is the one the account service stored
+    Right stored -> publishLiveEvent $! notificationFor personUUIDV stored
     Left err -> runLogging $ $(logError) $ Text.concat
       [ "V1.NotificationClient.notify: failed to notify "
       , TE.decodeUtf8 (BS.fromShort (AccountAPI.unUUID personUUIDV))
@@ -105,7 +119,8 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
       , err
       ]
   where
-    onConnectException :: SomeException -> IO (Either Text ())
+    onConnectException
+      :: SomeException -> IO (Either Text NotificationInfo)
     onConnectException err = return $! Left (Text.pack (show err))
 
 -- | tells the given account about one of its offers.

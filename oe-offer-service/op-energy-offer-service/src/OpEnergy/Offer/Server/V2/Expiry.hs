@@ -33,7 +33,7 @@ import           OpEnergy.Offer.Server.V1.OfferService
                    , notAcceptableAtFilter
                    )
 import           OpEnergy.Offer.Server.V1.LiveEvent
-                   ( LiveEvent(..)
+                   ( broadcastWithBalances
                    , changedBalance
                    )
 import           OpEnergy.Offer.Server.V1.WebSocketService
@@ -66,7 +66,7 @@ expireStaleOffers tipHeight =
     mclosed <- withLiveEventOrder $ do
       mclosedV <- refundAndCloseOffer offerId Expired now
       forM_ mclosedV $ \(offerVal, _refunded, ecredited) ->
-        publishLiveEvent $! LiveEvent
+        publishLiveEvent $! broadcastWithBalances
           (LiveMessageOfferChanged
             (offerInfoFromEntity (Entity offerId offerVal)))
           (changedBalance (offerPersonUUID offerVal) ecredited)

@@ -30,6 +30,9 @@ import qualified Data.Text                  as Text
 import           Data.Word                  (Word64)
 
 import           Data.OpEnergy.API.V1.Block (BlockHeight)
+import           Data.OpEnergy.Account.API.V2.NotificationInfo
+                 ( NotificationInfo
+                 )
 import           Data.OpEnergy.Account.API.V1.Account
                  ( AccountToken
                  , everifyAccountToken
@@ -93,6 +96,12 @@ data LiveMessage
     -- ^ new balance, in sats, of the account given in a successful
     -- 'LiveRequestAuth'. Sent to that connection only, right after the
     -- notification of the change that caused it
+  | LiveMessageMyNotification NotificationInfo
+    -- ^ a notification written for the account given in a successful
+    -- 'LiveRequestAuth'. Sent to that connection only, as a notification
+    -- is addressed to one account and to nobody else. The row it carries
+    -- is the one the account service stored, so a client can show it
+    -- without reading the feed again
   | LiveMessageTelegramMessage TelegramMessageInfo
     -- ^ a message was said in the telegram group the trade chat is held
     -- in. Sent to every connection, as the group is one shared room and
@@ -150,6 +159,10 @@ liveMessagePairs (LiveMessageBlockNew height mmediantime) =
 liveMessagePairs (LiveMessageMyBalance balance) =
   [ "type" .= ("my.balance" :: Text)
   , "balance" .= balance
+  ]
+liveMessagePairs (LiveMessageMyNotification notification) =
+  [ "type" .= ("my.notification" :: Text)
+  , "notification" .= notification
   ]
 liveMessagePairs (LiveMessageTelegramMessage message) =
   [ "type" .= ("chat.message" :: Text)

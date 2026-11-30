@@ -53,7 +53,7 @@ import           OpEnergy.Offer.Server.V1.PlatformStats (addCollectedFeeTx)
 import qualified OpEnergy.Offer.Server.V1.NotificationClient
                  as NotificationClient
 import           OpEnergy.Offer.Server.V1.LiveEvent
-                 ( LiveEvent(..)
+                 ( broadcastWithBalances
                  , changedBalance
                  )
 import           OpEnergy.Offer.Server.V1.WebSocketService
@@ -191,12 +191,12 @@ settleContract (Entity contractId contract@Contract{..}) =
             )
         -- sent to every connection, so without yourRole. No chain tip is
         -- needed: a settled contract's confirmations don't depend on it
-        lift $ publishLiveEvent $! LiveEvent
+        -- only the winner's balance has changed
+        lift $ publishLiveEvent $! broadcastWithBalances
           (LiveMessageContractSettled
             (contractInfoFromEntity Nothing Nothing
               (Entity contractId settledContract))
           )
-          -- only the winner's balance has changed
           (changedBalance winnerUUID ecredited)
         return $! either (const False) (const True) ecredited
       else return False

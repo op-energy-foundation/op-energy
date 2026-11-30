@@ -38,7 +38,9 @@ import           Data.OpEnergy.Account.API.V2.BalanceAdjustResult
                  )
 import           Data.OpEnergy.Account.API.V2.LedgerReason(LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.Offer(Offer(..), offerInfoFromEntity)
-import           OpEnergy.Offer.Server.V1.LiveEvent(LiveEvent(..))
+import           OpEnergy.Offer.Server.V1.LiveEvent
+                   ( broadcastWithBalances
+                   )
 import           OpEnergy.Offer.Server.V1.WebSocketService
                    ( publishLiveEvent
                    , withLiveEventOrderE
@@ -119,7 +121,7 @@ post token PostOfferRequest{..} =
     case einserted of
       Right key -> do
         let offerInfo = offerInfoFromEntity (Entity key offerRow)
-        lift $ publishLiveEvent $! LiveEvent
+        lift $ publishLiveEvent $! broadcastWithBalances
           (LiveMessageOfferCreated offerInfo)
           [(personUUIDV, makerBalance)]
         return $! PostOfferResult

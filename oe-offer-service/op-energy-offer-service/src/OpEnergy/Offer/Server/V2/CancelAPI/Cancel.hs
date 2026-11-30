@@ -52,7 +52,7 @@ import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
 import           Data.OpEnergy.Account.API.V2.LedgerReason(LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.Offer
 import           OpEnergy.Offer.Server.V1.LiveEvent
-                   ( LiveEvent(..)
+                   ( broadcastWithBalances
                    , changedBalance
                    )
 import qualified OpEnergy.Offer.Server.V1.NotificationClient
@@ -108,7 +108,7 @@ cancel idText token =
         )
 
     let offerInfo = offerInfoFromEntity (Entity key updatedVal)
-    lift $ publishLiveEvent $! LiveEvent
+    lift $ publishLiveEvent $! broadcastWithBalances
       (LiveMessageOfferChanged offerInfo)
       (changedBalance personUUIDV ecredited)
     return $! (offerInfo, unfilled, refundAmount, ecredited)
