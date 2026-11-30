@@ -73,7 +73,7 @@ import           OpEnergy.Offer.Server.V1.Telegram.Client
                  , senderDisplayNameOf
                  , withTelegram
                  )
-import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
+import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
 import           OpEnergy.Offer.Server.V1.WebSocketService (publishLiveEvent)
 import           Data.OpEnergy.Offer.API.V1.LiveMessage (LiveMessage(..))
@@ -345,12 +345,10 @@ pollOnce token chatId' =
       return ()
     -- only what was actually written is announced: a redelivery, which the
     -- unique constraint turned into nothing, must not be announced twice
-    announce (row, wasEdit) = publishLiveEvent $! LiveEvent
-      { liveEventMessage =
-          ( if wasEdit then LiveMessageTelegramEdited else LiveMessageTelegramMessage
-          ) $! telegramMessageInfoOf Nothing row
-      , liveEventBalances = []
-      }
+    announce (row, wasEdit) = publishLiveEvent $! broadcast
+      ( ( if wasEdit then LiveMessageTelegramEdited else LiveMessageTelegramMessage
+        ) $! telegramMessageInfoOf Nothing row
+      )
     store message
       | mirroredIsEdit message =
           let row = mirroredRow message
@@ -499,11 +497,8 @@ reconcileDeletions state token chatId' = do
           <> " has gone from the group but could not be marked as removed"
           )
         Just () -> do
-          runAppT state $ publishLiveEvent $! LiveEvent
-            { liveEventMessage =
-                LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId'))
-            , liveEventBalances = []
-            }
+          runAppT state $ publishLiveEvent $! broadcast
+            (LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId')))
           runAppT state $ runLogging $ $(logInfo)
             ( "reconcileDeletions: message " <> tshow messageId'
             <> " was removed in telegram and is no longer shown"

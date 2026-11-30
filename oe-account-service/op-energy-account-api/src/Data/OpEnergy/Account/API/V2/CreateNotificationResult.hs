@@ -1,6 +1,10 @@
 {-- | What the internal endpoint answers when it has notified an account:
- - the notification it wrote, so a caller can name it in its log when it
- - later has to explain what an account was told.
+ - the row it wrote, as a client reads it.
+ -
+ - The whole row rather than its identifier, because the caller announces
+ - it over its websocket: sending what came back means a client is shown
+ - the notification, which was stored, rather than one the caller built a
+ - second time from the same parts and a clock of its own.
  -}
 {-# LANGUAGE DeriveGeneric              #-}
 {-# LANGUAGE DeriveDataTypeable         #-}
@@ -17,19 +21,20 @@ import           Control.Lens
 import           Data.Typeable              (Typeable)
 import           GHC.Generics
 
-import           Data.OpEnergy.Account.API.V1.UUID (UUID, defaultUUID)
 import           Data.OpEnergy.Account.API.V2.NotificationInfo
                  ( NotificationInfo
+                 , defaultNotificationInfo
                  )
 
 -- | result of the internal/notifications API call
 data CreateNotificationResult = CreateNotificationResult
-  { uuid :: UUID NotificationInfo
+  { notification :: NotificationInfo
   }
   deriving (Show, Generic, Typeable)
 
 defaultCreateNotificationResult :: CreateNotificationResult
-defaultCreateNotificationResult = CreateNotificationResult defaultUUID
+defaultCreateNotificationResult =
+  CreateNotificationResult defaultNotificationInfo
 
 instance ToJSON CreateNotificationResult
 instance FromJSON CreateNotificationResult

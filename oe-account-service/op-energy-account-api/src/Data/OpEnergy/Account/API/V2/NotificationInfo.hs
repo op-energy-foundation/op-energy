@@ -50,7 +50,7 @@ data NotificationInfo = NotificationInfo
     -- ^ when it was read, and 'Nothing' while it has not been
   , createdAt :: POSIXTime
   }
-  deriving (Show, Generic, Typeable)
+  deriving (Eq, Show, Generic, Typeable)
 
 defaultNotificationInfo :: NotificationInfo
 defaultNotificationInfo = NotificationInfo

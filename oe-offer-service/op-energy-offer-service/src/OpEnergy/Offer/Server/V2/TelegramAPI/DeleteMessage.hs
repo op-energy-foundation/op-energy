@@ -35,7 +35,7 @@ import           OpEnergy.Offer.Server.V1.Config
                  ( Config(..)
                  , TelegramBotToken(..)
                  )
-import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
+import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.TelegramMessage
                  ( markTelegramMessageDeletedTx
                  )
@@ -99,8 +99,6 @@ deleteMessage messageIdV token =
   now <- getCurrentTimeDB
   exceptTMaybeT dbQueryError $ withDBTransaction "V2.TelegramAPI.DeleteMessage"
     $ markTelegramMessageDeletedTx chatId' messageId' moderatorUUID now
-  lift $ publishLiveEvent $! LiveEvent
-    { liveEventMessage = LiveMessageTelegramDeleted messageIdV
-    , liveEventBalances = []
-    }
+  lift $ publishLiveEvent $! broadcast
+    (LiveMessageTelegramDeleted messageIdV)
   return NoContent

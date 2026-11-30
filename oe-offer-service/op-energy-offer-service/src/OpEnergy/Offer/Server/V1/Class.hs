@@ -59,14 +59,18 @@ data State = State
     -- ^ mediantime of the block at 'currentTip', 'Nothing' while blockspan
     -- service has not reported that block's header. Written and read
     -- together with 'currentTip', in one transaction
-  , liveEvents :: TChan (Word64, LiveEvent)
-    -- ^ broadcast channel of published live events with their sequence
-    -- numbers: every websocket connection reads its own copy of it. Events
-    -- written while there are no connections are dropped
+  , liveEvents :: TChan (Maybe Word64, LiveEvent)
+    -- ^ broadcast channel of published live events, each with its sequence
+    -- number where it has one: every websocket connection reads its own
+    -- copy of it. An event, which broadcasts nothing and only carries
+    -- payloads addressed to one account, has no number -- it is not part
+    -- of the run a connection checks for holes. Events written while there
+    -- are no connections are dropped
   , liveEventSeq :: TVar Word64
-    -- ^ sequence number of the last published live event, 0 before the
-    -- first one. Changed only together with a write to 'liveEvents', in one
-    -- transaction, see "OpEnergy.Offer.Server.V1.WebSocketService"
+    -- ^ sequence number of the last live event, which was broadcast, 0
+    -- before the first one. Changed only together with a write to
+    -- 'liveEvents', in one transaction, see
+    -- "OpEnergy.Offer.Server.V1.WebSocketService"
   , liveEventOrder :: MVar ()
     -- ^ held by every change of offers, contracts or balances while it is
     -- made and its live events are published, see
