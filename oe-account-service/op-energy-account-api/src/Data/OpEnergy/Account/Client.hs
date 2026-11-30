@@ -13,6 +13,7 @@ module Data.OpEnergy.Account.Client
   ( getWhoAmI
   , deductBalance
   , creditBalance
+  , createNotification
   , withClientEither
   , withClient
   ) where
@@ -40,6 +41,15 @@ import           Data.OpEnergy.Account.API.V2.InternalBalanceAPI
                  ( DeductBalanceAPI
                  , CreditBalanceAPI
                  )
+import           Data.OpEnergy.Account.API.V2.CreateNotificationRequest
+                 ( CreateNotificationRequest
+                 )
+import           Data.OpEnergy.Account.API.V2.CreateNotificationResult
+                 ( CreateNotificationResult
+                 )
+import           Data.OpEnergy.Account.API.V2.InternalNotificationAPI
+                 ( CreateNotificationAPI
+                 )
 
 -- | full path to the whoami endpoint, used by servant-client
 type WhoAmIClientAPI
@@ -65,6 +75,18 @@ type CreditBalanceClientAPI
 
 creditBalance :: Text -> BalanceAdjustRequest -> ClientM BalanceAdjustResult
 creditBalance = client (Proxy :: Proxy CreditBalanceClientAPI)
+
+-- | full path to the notification endpoint, reusing the spec from
+-- InternalNotificationAPI
+type CreateNotificationClientAPI
+  = "api" :> "v2" :> "account" :> "internal" :> "notifications"
+    :> CreateNotificationAPI
+
+createNotification
+  :: Text
+  -> CreateNotificationRequest
+  -> ClientM CreateNotificationResult
+createNotification = client (Proxy :: Proxy CreateNotificationClientAPI)
 
 -- | performs one API call against the account service within its own fresh
 -- client environment.

@@ -38,6 +38,7 @@ import           OpEnergy.Offer.Server.V2 (offerServer)
 import           OpEnergy.Offer.Server.V1.WebSocketService (webSocketConnection)
 import qualified OpEnergy.Offer.Server.V2.Expiry as Expiry
 import qualified OpEnergy.Offer.Server.V2.Settlement as Settlement
+import qualified OpEnergy.Offer.Server.V2.Confirming as Confirming
 
 -- required by prometheus-client
 instance MonadMonitor (LoggingT IO)
@@ -104,5 +105,11 @@ schedulerMainLoop = do
       settledCount <- Settlement.settleContracts tip
       when (settledCount > 0) $
         runLogging $ $(logDebug) (tshow settledCount <> " contract(s) settled at tip " <> tshow tip)
+      -- after settlement, so a contract, which reached its target block
+      -- and its sixth confirmation between two ticks, is settled rather
+      -- than announced as confirming and settled in the same breath
+      confirmingCount <- Confirming.notifyConfirmingContracts tip
+      when (confirmingCount > 0) $
+        runLogging $ $(logDebug) (tshow confirmingCount <> " contract(s) started confirming at tip " <> tshow tip)
   liftIO $ threadDelay ((fromPositive delaySecs) * 1000000)
   schedulerMainLoop
