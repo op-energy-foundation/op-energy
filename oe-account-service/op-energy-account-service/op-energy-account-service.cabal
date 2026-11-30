@@ -111,6 +111,7 @@ library
                    , OpEnergy.Account.Server.V2.NotificationAPI.GetUnreadCount
                    , OpEnergy.Account.Server.V2.NotificationAPI.MarkRead
                    , OpEnergy.Account.Server.V2.NotificationAPI.MarkAllRead
+                   , OpEnergy.Account.Server.V2.NotificationAPI.ClearAll
                    , OpEnergy.Account.Server.V2.NotificationAPI.CreateNotification
 
                    , OpEnergy.BlockTimeStrike.Server

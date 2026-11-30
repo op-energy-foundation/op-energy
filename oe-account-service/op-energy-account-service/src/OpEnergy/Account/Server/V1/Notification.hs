@@ -37,6 +37,7 @@ module OpEnergy.Account.Server.V1.Notification
   , unreadCountTx
   , markReadTx
   , markAllReadTx
+  , clearAllTx
   , notificationExistsTx
   , notificationInfoFrom
   ) where
@@ -206,6 +207,18 @@ markAllReadTx key now =
     , NotificationReadAt ==. Nothing
     ]
     [ NotificationReadAt =. Just now ]
+
+-- | removes every notification of the given account.
+--
+-- A real delete and not a hidden flag: the account asked for them to be
+-- gone, and a row kept out of sight is a row, which still has to be read
+-- past on every page and still holds what it said. What each one reported
+-- can be read from what it reported on, so nothing is lost with them
+clearAllTx
+  :: MonadIO m
+  => PersonId
+  -> ReaderT SqlBackend m ()
+clearAllTx key = deleteWhere [ NotificationPersonId ==. key ]
 
 -- | Model -> API glue: a client is given the row's uuid and never its key
 notificationInfoFrom :: Entity Notification -> NotificationInfo

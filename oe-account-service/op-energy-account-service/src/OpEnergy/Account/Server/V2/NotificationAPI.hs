@@ -28,6 +28,8 @@ import           OpEnergy.Account.Server.V1.Class
                  ( AppM, AppT
                  )
 
+import qualified OpEnergy.Account.Server.V2.NotificationAPI.ClearAll
+                 as ClearAll
 import qualified OpEnergy.Account.Server.V2.NotificationAPI.GetNotifications
                  as GetNotifications
 import qualified OpEnergy.Account.Server.V2.NotificationAPI.GetUnreadCount
@@ -47,6 +49,11 @@ handlers
       -> Maybe Word32
       -> AppM NotificationsResult
     )
+
+  :<|> ( ClearAll.clearAllHandler
+         :: API.AccountToken
+         -> AppM UnreadCountResult
+       )
 
   :<|> ( GetUnreadCount.getUnreadCountHandler
          :: API.AccountToken

@@ -16,6 +16,7 @@ module Data.OpEnergy.Account.API.V2.NotificationAPI
   , GetUnreadCountAPI
   , MarkReadAPI
   , MarkAllReadAPI
+  , ClearAllAPI
   ) where
 
 import           Data.Word (Word32)
@@ -65,6 +66,15 @@ type GetNotificationsAPI
                    \account, newest first, with its unread count."
     :> Get '[JSON] NotificationsResult
 
+-- | removes every notification of the account
+type ClearAllAPI
+  = NotificationAuth
+    :> Description "Removes every notification of the authenticated \
+                   \account, and returns the unread count left, which is \
+                   \0. They are deleted rather than hidden: what each one \
+                   \reported can still be read from what it reported on."
+    :> Delete '[JSON] UnreadCountResult
+
 -- | the unread count on its own, which is what a client polls
 type GetUnreadCountAPI
   = NotificationAuth
@@ -99,6 +109,7 @@ type MarkAllReadAPI
 -- such notification exists
 type NotificationAPI
   = GetNotificationsAPI
+  :<|> ClearAllAPI
   :<|> "unread-count" :> GetUnreadCountAPI
   :<|> "read-all" :> MarkAllReadAPI
   :<|> MarkReadAPI
