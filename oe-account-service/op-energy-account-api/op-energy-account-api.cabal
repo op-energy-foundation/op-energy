@@ -96,6 +96,14 @@ library
                    , Data.OpEnergy.Account.API.V2.BalanceAdjustRequest
                    , Data.OpEnergy.Account.API.V2.BalanceAdjustResult
                    , Data.OpEnergy.Account.API.V2.InternalBalanceAPI
+                   , Data.OpEnergy.Account.API.V2.InternalNotificationAPI
+                   , Data.OpEnergy.Account.API.V2.NotificationAPI
+                   , Data.OpEnergy.Account.API.V2.NotificationInfo
+                   , Data.OpEnergy.Account.API.V2.NotificationKind
+                   , Data.OpEnergy.Account.API.V2.NotificationsResult
+                   , Data.OpEnergy.Account.API.V2.UnreadCountResult
+                   , Data.OpEnergy.Account.API.V2.CreateNotificationRequest
+                   , Data.OpEnergy.Account.API.V2.CreateNotificationResult
                    , Data.OpEnergy.Account.Client
                    , Data.OpEnergy.BlockTime.API.V2
                    , Data.OpEnergy.BlockTime.API.V2.BlockSpanTimeStrike

@@ -42,6 +42,9 @@ import           OpEnergy.BlockTimeStrike.Server.V1.BlockTimeStrikeGuess
 import           OpEnergy.Account.Server.V1.LedgerEntry
                  ( migrateLedgerEntry
                  )
+import           OpEnergy.Account.Server.V1.Notification
+                 ( migrateNotification
+                 )
 import           OpEnergy.Account.Server.V1.WalletPayment
                  ( migrateWalletPayment
                  )
@@ -80,6 +83,7 @@ getConnection config = do
     -- print migrations to stdout just for information to get of schema difference
     printMigration migrateAccount
     printMigration migrateLedgerEntry
+    printMigration migrateNotification
     printMigration migrateWalletPayment
     printMigration migrateBlockTimeStrike
     printMigration migrateBlockTimeStrikeGuess
@@ -90,6 +94,10 @@ getConnection config = do
     runMigration migrateLedgerEntry
     runMigration migrateWalletPayment
 
+    -- creates the table an account's notifications are kept in, for both
+    -- new and existing DBs
+    runMigration migrateNotification
+
     -- an account's wallet history reads its entries by person_id, newest
     -- first, and persistent creates no index for a foreign key. Without
     -- this every page of the history, and the count beside it, scans the
@@ -99,6 +107,33 @@ getConnection config = do
     rawExecute
       ( "CREATE INDEX IF NOT EXISTS ledger_entry_person_id_id_idx"
      <> " ON ledger_entry (person_id, id DESC)"
+      )
+      []
+
+    -- the notification feed reads an account's rows newest first, and
+    -- persistent creates no index for a foreign key. Without this every
+    -- page scans every account's notifications, and the table grows by a
+    -- row per thing that happens to anyone. Descending by id, which is
+    -- the order the feed pages in and the order its cursor steps through.
+    -- For both new and existing DBs
+    rawExecute
+      ( "CREATE INDEX IF NOT EXISTS notification_person_id_id_idx"
+     <> " ON notification (person_id, id DESC)"
+      )
+      []
+
+    -- the bell asks only how many of an account's notifications are
+    -- unread, and asks it on a timer. Partial, so it holds the unread
+    -- rows -- normally a handful -- rather than every notification ever
+    -- sent, and a count of one account's unread rows reads only those.
+    -- read_at IS NULL is a literal and not a parameter, so this index can
+    -- be shown to cover that query, which the wallet_payment index above
+    -- notes is not true of a predicate named by a parameter.
+    -- For both new and existing DBs
+    rawExecute
+      ( "CREATE INDEX IF NOT EXISTS notification_person_id_unread_idx"
+     <> " ON notification (person_id)"
+     <> " WHERE read_at IS NULL"
       )
       []
 

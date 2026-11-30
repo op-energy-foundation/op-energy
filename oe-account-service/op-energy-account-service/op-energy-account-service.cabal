@@ -104,6 +104,14 @@ library
                    , OpEnergy.Account.Server.V2.SecretAPI
                    , OpEnergy.Account.Server.V2.WhoAmIAPI
                    , OpEnergy.Account.Server.V2.InternalBalanceAPI
+                   , OpEnergy.Account.Server.V2.InternalNotificationAPI
+                   , OpEnergy.Account.Server.V1.Notification
+                   , OpEnergy.Account.Server.V2.NotificationAPI
+                   , OpEnergy.Account.Server.V2.NotificationAPI.GetNotifications
+                   , OpEnergy.Account.Server.V2.NotificationAPI.GetUnreadCount
+                   , OpEnergy.Account.Server.V2.NotificationAPI.MarkRead
+                   , OpEnergy.Account.Server.V2.NotificationAPI.MarkAllRead
+                   , OpEnergy.Account.Server.V2.NotificationAPI.CreateNotification
 
                    , OpEnergy.BlockTimeStrike.Server
                    , OpEnergy.BlockTimeStrike.Server.V1

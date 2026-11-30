@@ -49,6 +49,7 @@ module OpEnergy.Error
   , walletTooManyPendingInvoices
   , walletTooManyPayAttempts
   , ledgerReasonMismatch
+  , notificationNotFound
   ) where
 
 import           Data.Text(Text)
@@ -97,6 +98,7 @@ data BadRequestError
   | WalletTooManyPendingInvoices
   | WalletTooManyPayAttempts
   | LedgerReasonMismatch
+  | NotificationNotFound
 instance Show BadRequestError where
   show CalculatedGuessesCountNotFound = "calculated guesses count not found"
   show SecretNotRecoverable = "account was registered before recoverable secrets; use regenerate"
@@ -142,6 +144,7 @@ instance Show BadRequestError where
   show WalletTooManyPayAttempts =
     "too many payments have been attempted by this account, try again later"
   show LedgerReasonMismatch = "reason does not describe this direction"
+  show NotificationNotFound = "notification not found"
 
 data InternalError
   = Unspecified Text
@@ -274,6 +277,9 @@ walletTooManyPayAttempts =
   CallstackError "" $! BadRequest WalletTooManyPayAttempts
 ledgerReasonMismatch :: CallstackError
 ledgerReasonMismatch = CallstackError "" $! BadRequest LedgerReasonMismatch
+
+notificationNotFound :: CallstackError
+notificationNotFound = CallstackError "" $! BadRequest NotificationNotFound
 
 -- | renders an error for a log line, as its callstack and its reason
 describeError :: CallstackError -> Text
