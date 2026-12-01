@@ -202,9 +202,31 @@ login secret = do
         -- one" lands on top of it, putting the counter back to where the
         -- ban had moved it from -- so a token issued here would match
         -- again if the ban were ever lifted
-        updated <- liftIO $! P.observeDuration accountUpdateLoginsCount $ flip runSqlPersistMPool pool $ do
-          updateGet personKey [ PersonLoginsCount +=. 1 ]
-        let loginsCount = personLoginsCount updated
+        -- the counter is raised only while the account is still unbanned,
+        -- and the row is read back in the same transaction. A ban raises
+        -- the same counter to revoke the tokens an account holds, and it
+        -- reads bannedAt a moment before this: without the condition, a
+        -- ban committing in between would be followed by this increment
+        -- and the token would carry the count the row then holds -- so it
+        -- would match again if the ban were ever lifted by hand. Either
+        -- this wins and the ban's own increment leaves the token dead, or
+        -- the ban wins and nothing is issued
+        mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
+          $ flip runSqlPersistMPool pool $ do
+            raised <- updateWhereCount
+              [ PersonId ==. personKey
+              , PersonBannedAt ==. Nothing
+              ]
+              [ PersonLoginsCount +=. 1 ]
+            if raised /= 1 then return Nothing else do
+              mrow <- get personKey
+              return $! fmap personLoginsCount mrow
+        loginsCount <- case mcounted of
+          Just counted -> return counted
+          Nothing -> do
+            let err = "ERROR: login: this account is banned"
+            runLogging $ $(logError) err
+            throwJSON err403 err
         token <- liftIO $ P.observeDuration accountTokenEncrypt $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)
         return $! API.verifyAccountToken $! Text.decodeUtf8 token
 

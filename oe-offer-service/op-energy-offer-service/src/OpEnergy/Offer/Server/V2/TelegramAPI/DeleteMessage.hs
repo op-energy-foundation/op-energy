@@ -154,18 +154,24 @@ deleteMessage messageIdV token =
   -- only marks the copy once telegram has agreed, and holding a lock
   -- across that round trip would serialise the chat behind it
   withTelegramChatOrderE $ do
-    ExceptT $ withDBTransaction "V2.TelegramAPI.DeleteMessage"
+    marked <- ExceptT $ withDBTransaction "V2.TelegramAPI.DeleteMessage"
       $ markTelegramMessageDeletedTx chatId' messageId' moderatorUUID now
-    -- built from the number rather than from the text, which arrived:
-    -- every other producer of a message id spells it that way, and a
-    -- reader matching this against the feed would miss a message, which
-    -- was asked about under a spelling of its own -- "0004211" for 4211,
-    -- say
-    lift $ publishLiveEvent $! LiveEvent
-      { liveEventMessage =
-          LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId'))
-      , liveEventBalances = []
-      }
+    -- announced only where this call is what removed it. The read above
+    -- happens before telegram is asked, so the reconciliation sweep can
+    -- have marked the same message in between -- and announcing it again
+    -- would say the removal twice
+    when (marked > 0)
+      -- built from the number rather than from the text, which arrived:
+      -- every other producer of a message id spells it that way, and a
+      -- reader matching this against the feed would miss a message, which
+      -- was asked about under a spelling of its own -- "0004211" for
+      -- 4211, say
+      $ lift $ publishLiveEvent $! LiveEvent
+          { liveEventMessage =
+              LiveMessageTelegramDeleted
+                (TelegramMessageID (tshow messageId'))
+          , liveEventBalances = []
+          }
   return NoContent
   where
     -- telegram says so in words rather than in a code of its own: every

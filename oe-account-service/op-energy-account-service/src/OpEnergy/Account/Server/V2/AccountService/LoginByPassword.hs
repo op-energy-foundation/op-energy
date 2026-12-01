@@ -92,10 +92,25 @@ loginByPassword (PasswordLoginRequest dn pw) =
   -- "the value I read plus one" lands on top of it and puts the counter
   -- back where the ban moved it from -- so a token issued here would
   -- match again if the ban were ever lifted
-  updated <- liftIO $! P.observeDuration accountUpdateLoginsCount
-    $ flip runSqlPersistMPool pool
-    $ updateGet personKey [ PersonLoginsCount +=. 1 ]
-  let loginsCount = personLoginsCount updated
+  -- raised only while the account is still unbanned, and read back in
+  -- the same transaction. The check above happens a moment before this,
+  -- and a ban raises the same counter to revoke the tokens an account
+  -- holds: without the condition, a ban committing in between would be
+  -- followed by this increment and the token would carry the count the
+  -- row then holds, so it would match again if the ban were ever lifted
+  -- by hand. Either this wins and the ban's own increment leaves the
+  -- token dead, or the ban wins and nothing is issued
+  mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
+    $ flip runSqlPersistMPool pool $ do
+      raised <- updateWhereCount
+        [ PersonId ==. personKey
+        , PersonBannedAt ==. Nothing
+        ]
+        [ PersonLoginsCount +=. 1 ]
+      if raised /= 1 then return Nothing else do
+        mrow <- get personKey
+        return $! fmap personLoginsCount mrow
+  loginsCount <- exceptTMaybeT accountBanned $! return mcounted
   token <- liftIO $ P.observeDuration accountTokenEncrypt
     $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey
     $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)

@@ -214,17 +214,23 @@ markTelegramMessageGoneTx chatId' messageId' now =
 -- The row stays. Telegram never tells a bot that a message was deleted, so
 -- a row deleted outright would be written again by the next redelivery, and
 -- the unique constraint cannot catch that once the row is gone.
+-- Answers how many rows it changed, which is one or none. Only a row,
+-- which is not already removed, is written: the reconciliation sweep can
+-- mark the same message while a moderator's delete is still waiting on
+-- telegram, and without the predicate this would write its own moderator
+-- over that and announce the removal a second time.
 markTelegramMessageDeletedTx
   :: MonadIO m
   => Int64
   -> Int64
   -> AccountAPI.UUID AccountAPI.Person
   -> UTCTime
-  -> ReaderT SqlBackend m ()
+  -> ReaderT SqlBackend m Int64
 markTelegramMessageDeletedTx chatId' messageId' moderatorUUID now =
-  updateWhere
+  updateWhereCount
     [ TelegramGroupMessageChatId ==. chatId'
     , TelegramGroupMessageMessageId ==. messageId'
+    , TelegramGroupMessageDeletedAt ==. Nothing
     ]
     [ TelegramGroupMessageDeletedAt =. Just now
     , TelegramGroupMessageDeletedByUUID =. Just moderatorUUID
