@@ -21,7 +21,8 @@ module OpEnergy.Account.Server.V1.AccountService
   , mgetPersonByDisplayName
   ) where
 
-import           Servant (err400)
+import           Data.Maybe (isJust)
+import           Servant (err400, err403)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO, MonadIO)
 import           Control.Monad.Logger(logError)
@@ -183,6 +184,16 @@ login secret = do
         let err = "ERROR: login: failed to find user account with given secret"
         runLogging $ $(logError) err
         throwJSON err400 err
+      -- refused here rather than by the lookup, so that V2's login can
+      -- answer its own error for the same account. The token this would
+      -- hand back is refused by 'mgetPersonByAccountToken' whatever
+      -- happens here, so this is not what enforces the ban -- but a
+      -- login, which succeeds and returns a token nothing accepts, reads
+      -- as the ban having been lifted
+      Just (Entity _ person) | isJust (personBannedAt person) -> do
+        let err = "ERROR: login: this account is banned"
+        runLogging $ $(logError) err
+        throwJSON err403 err
       Just (Entity personKey person) -> do
         -- raised by the statement, which reads it back, and not by
         -- writing a number this call worked out beforehand: a ban raises
@@ -212,15 +223,12 @@ mgetPersonByHashedSecret hashedSecret = do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
     liftIO $! P.observeDuration accountDBLookup $ flip runSqlPersistMPool pool $ do
-      -- a banned account is not found by its secret either, so the login
-      -- of V1 refuses it as V2's does. Its token would be refused by
-      -- 'mgetPersonByAccountToken' whatever happened here, so this is not
-      -- the thing, which enforces the ban -- but a login, which answers
-      -- with a token nothing accepts, reads as the ban having been lifted
-      mperson <- selectFirst
-        [ PersonHashedSecret ==. hashedSecret
-        , PersonBannedAt ==. Nothing
-        ] []
+      -- the ban is not filtered here, although both callers refuse a
+      -- banned account: 'V2.AccountService.Login' answers its own 403 for
+      -- one, which needs the row to see that it is banned, and filtering
+      -- it away here would leave that answer unreachable and the login
+      -- indistinguishable from a wrong secret
+      mperson <- selectFirst [ PersonHashedSecret ==. hashedSecret ] []
       case mperson of
         Nothing -> return Nothing
         Just (Entity key person) -> do
