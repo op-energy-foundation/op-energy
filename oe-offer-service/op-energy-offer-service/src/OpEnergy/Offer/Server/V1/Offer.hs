@@ -88,6 +88,13 @@ instance PersistField ContractStatus where
 instance PersistFieldSql ContractStatus where
   sqlType _ = SqlString
 
+-- | Note on @Contract.confirmingNotifiedAt@: "confirming" is not a status
+-- of its own -- it is worked out at read time from the chain tip against
+-- the target block, see 'liveConfirmations' -- so there is no change of
+-- state to notify from, and the sweep, which looks for it, needs
+-- somewhere to record that it already has. Without it every tick would
+-- find the same contracts and tell both accounts again.
+
 share [mkPersist sqlSettings, mkMigrate "migrateOffer"] [persistLowerCase|
 
 -- | one row per offer group
@@ -129,6 +136,7 @@ Contract
   createdAtBlock (Natural Int)
   matchedAt UTCTime
   settledAt UTCTime Maybe
+  confirmingNotifiedAt UTCTime Maybe
   deriving Eq Show
 |]
 
@@ -157,6 +165,30 @@ offerInfoFrom idText Offer{..} = API.OfferInfo
 offerInfoFromEntity :: Entity Offer -> API.OfferInfo
 offerInfoFromEntity (Entity key offerVal) = offerInfoFrom (tshow (fromSqlKey key)) offerVal
 
+-- | confirmations of a live contract at the given chain tip: the blocks
+-- mined after its target block.
+--
+-- Counted here once, because two things read it and they have to agree --
+-- the contract, which the API returns, and the notification, which says a
+-- trade has started confirming. A user told "(1/6)" and then shown "0" on
+-- the trade itself would be reading about two different things.
+--
+-- The target block itself does not count, so the number reaches
+-- 'C.settlementConfirmations' exactly when the settlement sweep takes the
+-- contract -- which is what the sweep waits for.
+--
+-- Never more than 'C.settlementConfirmations': a live contract at a
+-- higher tip is one the settlement sweep has not reached yet, not one
+-- with more confirmations than a settled contract reports.
+--
+-- Example:
+--
+-- > liveConfirmations tip targetBlock
+liveConfirmations :: BlockHeight -> Natural Int -> Word64
+liveConfirmations tip targetBlock =
+  min C.settlementConfirmations
+    (fromIntegral (max 0 (fromNatural tip - fromNatural targetBlock)))
+
 -- | how an offer is referred to in an account's ledger, eg @"offer:42"@
 offerReference :: OfferId -> Text
 offerReference key = "offer:" <> tshow (fromSqlKey key)
@@ -164,6 +196,34 @@ offerReference key = "offer:" <> tshow (fromSqlKey key)
 -- | how a contract is referred to in an account's ledger, eg @"contract:17"@
 contractReference :: ContractId -> Text
 contractReference key = "contract:" <> tshow (fromSqlKey key)
+
+-- | how an offer is named in the text of a notification, eg @"OFR-42"@,
+-- and a contract @"CTR-17"@.
+--
+-- The prototype's shape. Its own identifiers are of that form, so its
+-- wording reads "Offer OFR-42 matched" and "CTR-17 (maker) won", and the
+-- text here has to read the same. The number in it is this service's own
+-- key, which is what the rest of the API calls an offer by
+offerLabel :: OfferId -> Text
+offerLabel key = "OFR-" <> tshow (fromSqlKey key)
+
+contractLabel :: ContractId -> Text
+contractLabel key = "CTR-" <> tshow (fromSqlKey key)
+
+-- | where the frontend shows an offer and the contracts of it, eg
+-- @"/offer/42"@.
+--
+-- By the offer's id and not a contract's, as that is the page, which
+-- exists: a contract is shown on the page of the offer it came from,
+-- which is how the trade lists link to it.
+--
+-- A notification carries this so that the record it names is one click
+-- away rather than a number the reader has to go and find. The prototype
+-- links every notification to the landing page instead -- it has no
+-- detail page to link to -- so this is the one place the wording of a
+-- notification does not follow it
+offerLink :: OfferId -> Text
+offerLink key = "/offer/" <> tshow (fromSqlKey key)
 
 -- | Model -> API glue for Contract.
 -- @mYourRole@ is @Just "maker"@ or @Just "taker"@ when the
@@ -178,15 +238,7 @@ contractInfoFromEntity mYourRole mTip (Entity key Contract{..}) =
   let idText = tshow (fromSqlKey key)
       offerIdText = tshow (fromSqlKey contractOfferId)
       confs = case (contractStatus, mTip) of
-        -- the blocks mined after the target block, and never more than the
-        -- settlement waits for: a live contract at a higher tip is one the
-        -- settlement sweep has not reached yet, not one with more
-        -- confirmations than a settled contract reports
-        (Live, Just tip) ->
-          let tipInt = fromNatural tip
-              tgtInt = fromNatural contractTargetBlock
-          in min C.settlementConfirmations
-            (fromIntegral (max 0 (tipInt - tgtInt)))
+        (Live, Just tip) -> liveConfirmations tip contractTargetBlock
         (Settled, _) -> C.settlementConfirmations
         _ -> 0
   in CAPI.ContractInfo

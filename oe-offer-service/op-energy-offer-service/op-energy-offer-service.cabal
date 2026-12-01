@@ -31,6 +31,7 @@ library
                    , OpEnergy.Offer.Server.V1.DB
                    , OpEnergy.Offer.Server.V1.DB.Migrations
                    , OpEnergy.Offer.Server.V1.AccountClient
+                   , OpEnergy.Offer.Server.V1.NotificationClient
                    , OpEnergy.Offer.Server.V1.BlockspanClient
                    , OpEnergy.Offer.Server.V1.Telegram.Client
                    , OpEnergy.Offer.Server.V1.TelegramMessage
@@ -64,6 +65,7 @@ library
                    , OpEnergy.Offer.Server.V2.AcceptAPI.Accept
                    , OpEnergy.Offer.Server.V2.Expiry
                    , OpEnergy.Offer.Server.V2.Settlement
+                   , OpEnergy.Offer.Server.V2.Confirming
 
                    , Data.Text.Show
                    , OpEnergy.Error

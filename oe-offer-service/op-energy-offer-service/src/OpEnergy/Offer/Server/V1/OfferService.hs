@@ -86,12 +86,18 @@ closeOfferIfOpenTx offerId newStatus now = do
 -- failure means for it. @Right Nothing@ is the offer declining to close --
 -- it is gone, already closed, or an accept has changed its matchedCount --
 -- which is an answer rather than a failure.
+--
+-- Answers the closed offer, the refund it was due, and the result of
+-- paying it: the creator's new balance, or the (already logged) error.
+-- The last two are not the same figure -- the middle one is what came
+-- back, the last is what the account then held.
 refundAndCloseOffer
   :: (MonadIO m, MonadMonitor m)
   => OfferId
   -> OfferStatus
   -> UTCTime
-  -> AppT m (Either CallstackError(Maybe (Offer, Either CallstackError Sats)))
+  -> AppT m
+      (Either CallstackError (Maybe (Offer, Sats, Either CallstackError Sats)))
 refundAndCloseOffer offerId newStatus now =
     let name = "V1.refundAndCloseOffer"
     in runExceptPrefixT name $ do
@@ -112,4 +118,7 @@ refundAndCloseOffer offerId newStatus now =
           <> " sats was NOT refunded -- "
           <> "creditBalance failed, needs manual reconciliation: " <> describeError err
           )
-      return $! Just (offerVal, ecredited)
+      -- the refund is returned beside the offer, as the caller tells the
+      -- account how much came back and working the figure out a second
+      -- time would let the message drift from the money
+      return $! Just (offerVal, Sats refundAmount, ecredited)
