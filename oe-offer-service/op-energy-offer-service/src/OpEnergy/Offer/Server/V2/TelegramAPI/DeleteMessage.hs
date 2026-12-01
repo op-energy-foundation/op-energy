@@ -14,12 +14,15 @@ module OpEnergy.Offer.Server.V2.TelegramAPI.DeleteMessage
   , deleteMessage
   ) where
 
+import           Control.Monad (when)
 import           Control.Monad.IO.Class (liftIO)
+import           Data.Maybe (isNothing)
 import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
 
+import           Database.Persist ((==.), selectFirst)
 import           Servant (NoContent(..))
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
@@ -40,7 +43,8 @@ import           OpEnergy.Offer.Server.V1.Config
                  )
 import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
 import           OpEnergy.Offer.Server.V1.TelegramMessage
-                 ( markTelegramMessageDeletedTx
+                 ( EntityField(..)
+                 , markTelegramMessageDeletedTx
                  )
 import qualified OpEnergy.Offer.Server.V1.Telegram.Client as Telegram
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
@@ -53,7 +57,8 @@ import           OpEnergy.Offer.Server.V2.TelegramAPI.CheckModerator
 import           OpEnergy.Error
                  ( CallstackError, eitherThrowJSON
                  , exceptTMaybeT, invalidRequest, runExceptPrefixT
-                 , telegramMessageNotDeletable, telegramNotConfigured
+                 , telegramMessageNotDeletable
+                 , telegramMessageNotMirrored, telegramNotConfigured
                  )
 
 -- | POST a removal of one message
@@ -94,6 +99,22 @@ deleteMessage messageIdV token =
   -- copy marked, so the feed never hides what the group still shows
   -- an unreachable telegram, or one answering with a status, is an outage
   -- rather than a refusal and is reported as one
+  -- the feed has to be showing it before telegram is asked. A message,
+  -- which this service has not mirrored yet -- a poll has read it from
+  -- telegram and not yet written it -- would be removed in telegram,
+  -- marked in nothing, announced as deleted, and then written and
+  -- announced by that poll: removed text appearing in the feed. The lock
+  -- below cannot cover that, as telegram is asked before it is taken.
+  -- There is also nothing to moderate in a message the website never
+  -- showed, so this is what the endpoint is for either way
+  mmirrored <- ExceptT $ withDBTransaction "V2.TelegramAPI.DeleteMessage.read"
+    $ selectFirst
+      [ TelegramGroupMessageChatId ==. chatId'
+      , TelegramGroupMessageMessageId ==. messageId'
+      , TelegramGroupMessageDeletedAt ==. Nothing
+      ]
+      []
+  when (isNothing mmirrored) $ throwE telegramMessageNotMirrored
   -- withTelegramSaying and not withTelegram: telegram refuses with a 4xx
   -- and its reason in the body, and the reason is the whole of what the
   -- branch below decides on. withTelegram would answer the status alone,

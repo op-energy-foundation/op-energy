@@ -154,9 +154,23 @@ in
               echo '\c ${cfg.db_name};'
             ) | psql
           fi
+          # the password goes into a file sed reads and not into sed's own
+          # arguments, for the reason credential_assignment above gives:
+          # the arguments of a running process are readable by any local
+          # user through /proc, so a password written into a sed filter is
+          # a password every account on the host can read while sed runs.
+          # printf is a shell builtin, so the value does not become the
+          # arguments of a process of its own either
+          umask 077
+          DB_PASSWORD_FILTER="$(mktemp)"
+          trap 'rm -f "$DB_PASSWORD_FILTER"' EXIT
+          printf 's|DB_PASSWORD_SECRET|%s|g\n' \
+            "$(cat $CREDENTIALS_DIRECTORY/DB_PASSWORD_SECRET)" \
+            > "$DB_PASSWORD_FILTER"
           cat "${initial_script cfg}" \
-            | sed "s|DB_PASSWORD_SECRET|$(cat $CREDENTIALS_DIRECTORY/DB_PASSWORD_SECRET)|g" \
+            | sed -f "$DB_PASSWORD_FILTER" \
             | psql 2>/dev/null
+          rm -f "$DB_PASSWORD_FILTER"
           for tbl in `psql -qAt -c "select tablename from pg_tables where schemaname = 'public';" ${cfg.db_name}` ; do
             psql -c "alter table \"$tbl\" owner to ${cfg.db_user}" ${cfg.db_name}
           done
