@@ -181,6 +181,7 @@ instance ToSchema SequencedMessage where
     contractSchema <- declareSchemaRef (Proxy :: Proxy ContractInfo)
     heightSchema   <- declareSchemaRef (Proxy :: Proxy BlockHeight)
     balanceSchema  <- declareSchemaRef (Proxy :: Proxy Word64)
+    notificationSchema <- declareSchemaRef (Proxy :: Proxy NotificationInfo)
     chatMessageSchema  <- declareSchemaRef (Proxy :: Proxy TelegramMessageInfo)
     messageIdSchema    <- declareSchemaRef (Proxy :: Proxy TelegramMessageID)
     return $! NamedSchema (Just "SequencedMessage") $ mempty
@@ -192,13 +193,14 @@ instance ToSchema SequencedMessage where
         , "contract.created and contract.settled carry contract,"
         , "block.new carries height and mediantime,"
         , "my.balance carries balance,"
+        , "my.notification carries notification,"
         , "chat.message and chat.edited carry message,"
         , "chat.deleted carries messageId, and"
         , "hello and pong carry nothing else."
         , "seq numbers the notifications sent to every connection, so a gap"
         , "in the numbers means that one was missed. The messages sent to"
-        , "one connection only -- pong, my.balance and the chain tip right"
-        , "after hello -- have no seq."
+        , "one connection only -- pong, my.balance, my.notification and the"
+        , "chain tip right after hello -- have no seq."
         , "The seq of hello is the number of the last notification published"
         , "before the connection opened, and 0 when none was published yet."
         , "The numbers start again when the service restarts, so they can"
@@ -219,6 +221,7 @@ instance ToSchema SequencedMessage where
               , "contract.settled"
               , "block.new"
               , "my.balance"
+              , "my.notification"
               , "chat.message"
               , "chat.edited"
               , "chat.deleted"
@@ -230,6 +233,7 @@ instance ToSchema SequencedMessage where
         , ( "height", heightSchema )
         , ( "mediantime", optionalNumber )
         , ( "balance", balanceSchema )
+        , ( "notification", notificationSchema )
         , ( "message", chatMessageSchema )
         , ( "messageId", messageIdSchema )
         ]
