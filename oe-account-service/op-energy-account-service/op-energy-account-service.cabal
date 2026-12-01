@@ -59,6 +59,7 @@ library
                    , OpEnergy.Account.Server.V1.Person
                    , OpEnergy.Account.Server.V1.LedgerEntry
                    , OpEnergy.Account.Server.V1.WalletInvoiceReservation
+                   , OpEnergy.Account.Server.V1.Notification
                    , OpEnergy.Account.Server.V1.WalletPayment
                    , OpEnergy.Account.Server.V1.WalletDeposits
                    , OpEnergy.Account.Server.V1.Wallet
@@ -102,6 +103,14 @@ library
                    , OpEnergy.Account.Server.V2.SecretAPI
                    , OpEnergy.Account.Server.V2.WhoAmIAPI
                    , OpEnergy.Account.Server.V2.InternalBalanceAPI
+                   , OpEnergy.Account.Server.V2.InternalNotificationAPI
+                   , OpEnergy.Account.Server.V2.NotificationAPI
+                   , OpEnergy.Account.Server.V2.NotificationAPI.GetNotifications
+                   , OpEnergy.Account.Server.V2.NotificationAPI.GetUnreadCount
+                   , OpEnergy.Account.Server.V2.NotificationAPI.MarkRead
+                   , OpEnergy.Account.Server.V2.NotificationAPI.MarkAllRead
+                   , OpEnergy.Account.Server.V2.NotificationAPI.ClearAll
+                   , OpEnergy.Account.Server.V2.InternalNotificationAPI.CreateNotification
 
                    , OpEnergy.BlockTimeStrike.Server
                    , OpEnergy.BlockTimeStrike.Server.V1

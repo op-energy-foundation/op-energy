@@ -53,6 +53,12 @@ import           Data.OpEnergy.Account.API.V2.LedgerReason
 import           OpEnergy.Account.Server.V1.LedgerEntry
                  ( LedgerDirection(..), LedgerEntry(..)
                  )
+import           OpEnergy.Account.Server.V1.Notification
+                 ( Notification(..)
+                 )
+import           Data.OpEnergy.Account.API.V2.NotificationKind
+                 ( NotificationKind(..)
+                 )
 import           OpEnergy.Account.Server.V1.Class (AppT, AppM, State(..), runLogging)
 import           OpEnergy.Account.Server.V1.Metrics(MetricsState(..))
 import           OpEnergy.Account.Server.V1.Person
@@ -85,6 +91,7 @@ register mRequestedName = do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
     uuid <- liftIO generateRandomUUID
+    notificationUUID <- liftIO generateRandomUUID
     secret <- liftIO $! API.generateAccountSecret configSalt
     -- stored in addition to the hash below, so that the secret link can be
     -- shown back to its owner later. See EncryptedAccountSecret
@@ -122,6 +129,28 @@ register mRequestedName = do
         , ledgerEntryBalanceAfter = Sats configStartingBalanceSats
         , ledgerEntryReference = Nothing
         , ledgerEntryCreatedAt = now
+        }
+      -- the account's first notification, written in the transaction,
+      -- which creates it, so an account either exists with its welcome or
+      -- does not exist. The offer service's notifications cannot be
+      -- written this way, as they are a call to this service rather than
+      -- a statement in the caller's transaction
+      insert_ $ Notification
+        { notificationPersonId = key
+        , notificationUuid = notificationUUID
+        , notificationKind = System
+        , notificationTitle = "Welcome to Op Energy"
+        -- the prototype's wording, including its {{secure_account}}
+        -- token: its renderer replaces that with a link to the profile,
+        -- so the copy is written once here rather than split between a
+        -- string and a sentence the frontend owns
+        , notificationBody =
+            "Start trading, or {{secure_account}} with a username and\
+            \ password."
+        , notificationLink = Nothing
+        , notificationReference = Nothing
+        , notificationReadAt = Nothing
+        , notificationCreatedAt = now
         }
       return key
     -- if we are here then uuid and secret are unique

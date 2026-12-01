@@ -35,12 +35,22 @@ import           Database.Persist.Sql
 
 import           Data.OpEnergy.Account.API.V1.Sats (Sats(..))
 import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
+import           Data.OpEnergy.Account.API.V1.UUID (generateRandomUUID)
+import           Data.OpEnergy.Account.API.V2.NotificationKind
+                 ( NotificationKind(..)
+                 )
+import           Data.OpEnergy.Account.API.V2.NotificationText
+                 ( groupedNumber
+                 )
 import           Data.OpEnergy.Account.API.V2.PaymentHash (PaymentHash(..))
 
 import           OpEnergy.Account.Server.V1.Class
                  ( AppT, State(..), profile, runLogging, withDBTransaction
                  )
 import           OpEnergy.Account.Server.V1.Config (Config(..))
+import           OpEnergy.Account.Server.V1.Notification
+                 ( Notification(..)
+                 )
 import           OpEnergy.Account.Server.V1.Person (PersonId)
 import           OpEnergy.Account.Server.V1.LedgerEntry
                  ( LedgerDirection(..), adjustBalanceTx, ledgerReference
@@ -120,7 +130,17 @@ creditDepositOnceTx personKey paymentHash now = runExceptT $ do
             Left err -> do
               lift transactionUndo
               throwE err
-            Right balance -> return $! Just balance
+            Right balance -> do
+              -- told in the same transaction as the credit, so the
+              -- account either has the sats and the telling or has
+              -- neither. The offer service's notifications cannot be
+              -- written this way -- they are a call to this service --
+              -- but a deposit is credited here, in this database
+              lift $ notifyFundedTx
+                (walletPaymentPersonId payment)
+                (walletPaymentAmountSats payment)
+                now
+              return $! Just balance
 
 -- | credits the incoming payments, which are settled and not yet credited.
 -- Run from the scheduler.
@@ -207,3 +227,37 @@ creditWaitingDeposits =
           ( "creditWaitingDeposits: could not note when the payment was "
           <> "last tried"
           )
+
+
+-- | tells an account that sats arrived in its wallet.
+--
+-- The prototype's wording, and its link: the wallet page is where the
+-- payment itself can be read, so that is where the row goes.
+--
+-- The prototype says two things here -- its seeded page calls this
+-- "Wallet funded" and the code behind its receive button calls it "Sats
+-- received". The seeded one is what the page shows, and the page is what
+-- this has to match.
+--
+-- Written in the caller's transaction, so a deposit, which is rolled
+-- back, takes its telling with it
+notifyFundedTx
+  :: MonadIO m
+  => PersonId
+  -> Sats
+  -> POSIXTime
+  -> ReaderT SqlBackend m ()
+notifyFundedTx key (Sats amount) now = do
+  notificationUUID <- liftIO generateRandomUUID
+  insert_ $ Notification
+    { notificationPersonId = key
+    , notificationUuid = notificationUUID
+    , notificationKind = WalletFunded
+    , notificationTitle = "Wallet funded"
+    , notificationBody =
+        "+" <> groupedNumber amount <> " sats received."
+    , notificationLink = Just "/wallet"
+    , notificationReference = Nothing
+    , notificationReadAt = Nothing
+    , notificationCreatedAt = now
+    }
