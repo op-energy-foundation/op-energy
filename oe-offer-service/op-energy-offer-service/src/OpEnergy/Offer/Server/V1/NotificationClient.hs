@@ -29,6 +29,7 @@ import qualified Control.Exception.Safe as E
 import           Control.Monad.IO.Class (MonadIO, liftIO)
 import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans.Reader (ask)
+import           System.Timeout (timeout)
 import qualified Data.ByteString.Short as BS (fromShort)
 import           Data.Text (Text)
 import qualified Data.Text as Text
@@ -96,11 +97,21 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
         , link = mlink
         , reference = mreference
         }
+  -- bounded, because the callers are the scheduler's sweeps and they call
+  -- this inline, once per account, after the change it describes. The
+  -- client builds a connection of its own per call with the default
+  -- thirty second timeout, so an account service, which accepts
+  -- connections and does not answer, would hold a settlement sweep for
+  -- thirty seconds times every contract it settled -- and the expiries
+  -- behind it wait for that
   eresult <- liftIO $! E.handle onConnectException $ do
-    eclientResult <- Client.withClientEither url
-      (Client.createNotification secret request)
-    return $! either (Left . describeClientError) (const (Right ()))
-      eclientResult
+    mclientResult <- timeout notifyTimeoutMicroseconds
+      $ Client.withClientEither url
+          (Client.createNotification secret request)
+    return $! case mclientResult of
+      Nothing -> Left "the account service did not answer in time"
+      Just eclientResult ->
+        either (Left . describeClientError) (const (Right ())) eclientResult
   case eresult of
     Right () -> return ()
     Left err -> runLogging $ $(logError) $ Text.concat
@@ -167,6 +178,18 @@ notifyAboutContract person offerId contractId kindV titleV bodyV =
 whenCredited :: Applicative f => Either e a -> f () -> f ()
 whenCredited (Left _) _ = pure ()
 whenCredited (Right _) act = act
+
+-- | how long one notification may take before it is given up on.
+--
+-- Short, and deliberately shorter than the client's own thirty seconds:
+-- what waits behind it is the rest of a scheduler tick -- the other
+-- settlements of the same sweep, and the expiries after them -- and none
+-- of those should be held up by an account service, which is not
+-- answering. A notification, which is given up on, is logged and lost,
+-- which is the trade every notification here already makes: the thing it
+-- describes has happened and can be read from what it happened to.
+notifyTimeoutMicroseconds :: Int
+notifyTimeoutMicroseconds = 5 * 1000000
 
 -- | describes a failed call by its status alone.
 --
