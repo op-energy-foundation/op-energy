@@ -192,14 +192,17 @@ messagesToReconcileTx chatId' howMany =
 -- moderator against it to say so. The row stays for the same reason as any
 -- other removal -- telegram can redeliver an update, and a row deleted
 -- outright would simply be written again.
+-- Answers how many rows it changed, which is one or none: a message,
+-- which somebody had already removed, is not news and must not be
+-- announced a second time.
 markTelegramMessageGoneTx
   :: MonadIO m
   => Int64
   -> Int64
   -> UTCTime
-  -> ReaderT SqlBackend m ()
+  -> ReaderT SqlBackend m Int64
 markTelegramMessageGoneTx chatId' messageId' now =
-  updateWhere
+  updateWhereCount
     [ TelegramGroupMessageChatId ==. chatId'
     , TelegramGroupMessageMessageId ==. messageId'
     , TelegramGroupMessageDeletedAt ==. Nothing

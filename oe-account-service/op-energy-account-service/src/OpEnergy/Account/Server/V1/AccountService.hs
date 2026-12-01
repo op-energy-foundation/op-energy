@@ -184,10 +184,16 @@ login secret = do
         runLogging $ $(logError) err
         throwJSON err400 err
       Just (Entity personKey person) -> do
-        -- increase loginsCount returning new value
-        loginsCount <- liftIO $! P.observeDuration accountUpdateLoginsCount $ flip runSqlPersistMPool pool $ do
-          update personKey [ PersonLoginsCount =. (personLoginsCount person + 1) ]
-          return (personLoginsCount person + 1)
+        -- raised by the statement, which reads it back, and not by
+        -- writing a number this call worked out beforehand: a ban raises
+        -- the same counter to revoke the tokens an account holds
+        -- ('V2.AdminAPI.BanUser'), and a write of "the value I read plus
+        -- one" lands on top of it, putting the counter back to where the
+        -- ban had moved it from -- so a token issued here would match
+        -- again if the ban were ever lifted
+        updated <- liftIO $! P.observeDuration accountUpdateLoginsCount $ flip runSqlPersistMPool pool $ do
+          updateGet personKey [ PersonLoginsCount +=. 1 ]
+        let loginsCount = personLoginsCount updated
         token <- liftIO $ P.observeDuration accountTokenEncrypt $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)
         return $! API.verifyAccountToken $! Text.decodeUtf8 token
 
@@ -206,7 +212,15 @@ mgetPersonByHashedSecret hashedSecret = do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
     liftIO $! P.observeDuration accountDBLookup $ flip runSqlPersistMPool pool $ do
-      mperson <- selectFirst [ PersonHashedSecret ==. hashedSecret ] []
+      -- a banned account is not found by its secret either, so the login
+      -- of V1 refuses it as V2's does. Its token would be refused by
+      -- 'mgetPersonByAccountToken' whatever happened here, so this is not
+      -- the thing, which enforces the ban -- but a login, which answers
+      -- with a token nothing accepts, reads as the ban having been lifted
+      mperson <- selectFirst
+        [ PersonHashedSecret ==. hashedSecret
+        , PersonBannedAt ==. Nothing
+        ] []
       case mperson of
         Nothing -> return Nothing
         Just (Entity key person) -> do

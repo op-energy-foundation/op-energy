@@ -172,8 +172,17 @@ redeemLinkCodeTx code' telegramUserId' now = do
               -- still unused, would each connect a telegram account to it.
               -- The claim answers how many rows it changed, and only the
               -- one, which changed it, goes on
+              -- the code itself is in the predicate and not only the row
+              -- it was read from. The row is the account's and is
+              -- rewritten in place when a replacement is asked for
+              -- ('putLinkCodeTx'), so a redemption, which read the code
+              -- before that, would otherwise claim the row now holding
+              -- the new code and connect a telegram account on a code,
+              -- which had been replaced -- spending the replacement in
+              -- the process
               claimed <- updateWhereCount
                 [ TelegramLinkCodeId ==. codeKey
+                , TelegramLinkCodeCode ==. code'
                 , TelegramLinkCodeUsedAt ==. Nothing
                 ]
                 [ TelegramLinkCodeUsedAt =. Just now ]

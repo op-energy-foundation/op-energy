@@ -75,10 +75,16 @@ login secret =
   -- said plainly rather than as an authentication failure: the secret is
   -- the right one, and its owner is owed the reason they cannot come back
   when (isJust (personBannedAt person)) $ throwE accountBanned
-  loginsCount <- liftIO $! P.observeDuration accountUpdateLoginsCount
-    $ flip runSqlPersistMPool pool $ do
-      update personKey [ PersonLoginsCount =. (personLoginsCount person + 1) ]
-      return (personLoginsCount person + 1)
+  -- raised by the statement, which reads it back, and not by writing a
+  -- number worked out beforehand: a ban raises the same counter to revoke
+  -- the tokens an account holds ('V2.AdminAPI.BanUser'), and a write of
+  -- "the value I read plus one" lands on top of it and puts the counter
+  -- back where the ban moved it from -- so a token issued here would
+  -- match again if the ban were ever lifted
+  updated <- liftIO $! P.observeDuration accountUpdateLoginsCount
+    $ flip runSqlPersistMPool pool
+    $ updateGet personKey [ PersonLoginsCount +=. 1 ]
+  let loginsCount = personLoginsCount updated
   token <- liftIO $ P.observeDuration accountTokenEncrypt
     $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey
     $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)

@@ -77,6 +77,7 @@ import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
 import           OpEnergy.Offer.Server.V1.WebSocketService
                  ( publishLiveEvent
+                 , withTelegramChatOrder
                  , withTelegramChatOrderE
                  )
 import           Data.OpEnergy.Offer.API.V1.LiveMessage (LiveMessage(..))
@@ -497,25 +498,39 @@ reconcileDeletions state token chatId' = do
       -- the DB's clock, not this process's: a stored time has to agree
       -- with what a later read of it returns
       goneAt <- runAppT state getCurrentTimeDB
-      mdone <- runAppT state
-        $ withDBTransaction "V1.TelegramMirror.reconcileDeletions.hide"
-        $ markTelegramMessageGoneTx chatId' messageId' goneAt
+      -- the third writer of the chat, so it takes the same lock as the
+      -- poll and the moderator's delete: it marks a row and announces
+      -- what it marked, and interleaved with the poll the deletion is
+      -- published before a message, which was already committed, so a
+      -- reader would be shown text the group no longer has. The probe of
+      -- telegram above stays outside the lock
+      mdone <- runAppT state $ withTelegramChatOrder $ do
+        edone <- withDBTransaction
+          "V1.TelegramMirror.reconcileDeletions.hide"
+          $ markTelegramMessageGoneTx chatId' messageId' goneAt
+        -- announced only where a row changed: a message, which a
+        -- moderator had already removed, is not news and announcing it
+        -- again would say it twice
+        case edone of
+          Right changed | changed > 0 -> publishLiveEvent $! LiveEvent
+            { liveEventMessage =
+                LiveMessageTelegramDeleted
+                  (TelegramMessageID (tshow messageId'))
+            , liveEventBalances = []
+            }
+          _ -> return ()
+        return edone
       case mdone of
         Left err -> runAppT state $ runLogging $ $(logWarn)
           ( "reconcileDeletions: message " <> tshow messageId'
           <> " has gone from the group but could not be marked as removed: "
           <> describeError err
           )
-        Right () -> do
-          runAppT state $ publishLiveEvent $! LiveEvent
-            { liveEventMessage =
-                LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId'))
-            , liveEventBalances = []
-            }
-          runAppT state $ runLogging $ $(logInfo)
-            ( "reconcileDeletions: message " <> tshow messageId'
-            <> " was removed in telegram and is no longer shown"
-            )
+        Right 0 -> return ()
+        Right _ -> runAppT state $ runLogging $ $(logInfo)
+          ( "reconcileDeletions: message " <> tshow messageId'
+          <> " was removed in telegram and is no longer shown"
+          )
 
 -- | asks telegram, now and then, whether the bot is still in the group.
 --
