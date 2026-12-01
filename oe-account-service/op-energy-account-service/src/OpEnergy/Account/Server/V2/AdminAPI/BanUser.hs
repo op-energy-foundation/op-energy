@@ -28,16 +28,26 @@ import           Control.Monad.Trans.Except (throwE)
 import           Data.Time.Clock (getCurrentTime)
 import           Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 
+import qualified Data.ByteString.Short as BS (fromShort)
+import           Data.Text (Text)
+import qualified Data.Text.Encoding as TE
+
 import           Database.Persist.Postgresql
+import           Servant.API (toQueryParam)
 
 import qualified Data.OpEnergy.Account.API.V1.Account as API
-import           Data.OpEnergy.Account.API.V1.UUID (UUID)
+import           Data.OpEnergy.Account.API.V1.UUID (UUID, unUUID)
 import           Data.OpEnergy.Account.API.V2.BanUserResult
                  ( BanUserResult(..)
                  )
 
 import           OpEnergy.Account.Server.V1.Class
                  ( AppM, State(..), runLogging, profile)
+import           OpEnergy.Account.Server.V1.ModerationLog
+                 ( ModerationAction(..)
+                 , ModerationTarget(..)
+                 , recordModerationTx
+                 )
 import           OpEnergy.Account.Server.V1.Person
 import           OpEnergy.Account.Server.V2.AccountService.CheckModerator
                  ( checkModerator)
@@ -86,6 +96,28 @@ banUser targetUUID token =
       , PersonLoginsCount +=. 1
       , PersonLastUpdated =. now
       ]
+    -- in the same transaction as the ban, which is what the log is for: an
+    -- account, which is banned with no row saying who banned it, cannot be
+    -- answered for afterwards, and a row without the ban would say
+    -- something happened, which did not. The display name goes in the
+    -- details, as it is what a reader of the log recognises an account by
+    -- and it can be changed afterwards
+    recordModerationTx
+      (personUuid moderator)
+      BanAccount
+      AccountTarget
+      (uuidText (personUuid target))
+      (Just (toQueryParam (personDisplayName target)))
+      now
   return $! BanUserResult
     (apiModelUUIDPerson $ personUuid target)
     (personDisplayName target)
+
+-- | the text of a uuid, which is what the moderation log names a target
+-- by: its ids are text, because the things a moderator acts on are not of
+-- one type.
+--
+-- The model 'Person' and not the API one: this is the uuid as the row
+-- carries it
+uuidText :: UUID Person -> Text
+uuidText = TE.decodeUtf8 . BS.fromShort . unUUID
