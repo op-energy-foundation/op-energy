@@ -73,7 +73,7 @@ import           OpEnergy.Offer.Server.V1.Telegram.Client
                  , senderDisplayNameOf
                  , withTelegram
                  )
-import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
+import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
 import           OpEnergy.Offer.Server.V1.WebSocketService
                  ( publishLiveEvent
@@ -369,16 +369,14 @@ pollOnce token chatId' =
       return ()
     -- only what was actually written is announced: a redelivery, which the
     -- unique constraint turned into nothing, must not be announced twice
-    announce names (row, wasEdit) = publishLiveEvent $! LiveEvent
-      { liveEventMessage =
-          ( if wasEdit then LiveMessageTelegramEdited else LiveMessageTelegramMessage
-          ) $! telegramMessageInfoOf
-                 ( telegramGroupMessageSenderId row
-                   >>= flip Map.lookup names
-                 )
-                 row
-      , liveEventBalances = []
-      }
+    announce names (row, wasEdit) = publishLiveEvent $! broadcast
+      ( ( if wasEdit then LiveMessageTelegramEdited else LiveMessageTelegramMessage
+        ) $! telegramMessageInfoOf
+               ( telegramGroupMessageSenderId row
+                 >>= flip Map.lookup names
+               )
+               row
+      )
     store message
       | mirroredIsEdit message =
           let row = mirroredRow message
@@ -534,12 +532,10 @@ reconcileDeletions state token chatId' = do
         -- moderator had already removed, is not news and announcing it
         -- again would say it twice
         case edone of
-          Right changed | changed > 0 -> publishLiveEvent $! LiveEvent
-            { liveEventMessage =
-                LiveMessageTelegramDeleted
-                  (TelegramMessageID (tshow messageId'))
-            , liveEventBalances = []
-            }
+          Right changed | changed > 0 -> publishLiveEvent $! broadcast
+            ( LiveMessageTelegramDeleted
+                (TelegramMessageID (tshow messageId'))
+            )
           _ -> return ()
         return edone
       case mdone of

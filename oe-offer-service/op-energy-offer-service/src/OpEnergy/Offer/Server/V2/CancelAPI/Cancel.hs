@@ -53,7 +53,7 @@ import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
 import           OpEnergy.Offer.Server.V1.Offer
 import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.LiveEvent
-                   ( LiveEvent(..)
+                   ( broadcastWithBalances
                    , changedBalance
                    )
 import qualified OpEnergy.Offer.Server.V1.NotificationClient
@@ -103,7 +103,7 @@ cancel idText token =
     -- would otherwise go on showing an offer, which can not be cancelled
     -- again, until it reloads the list
     let offerInfo = offerInfoFromEntity (Entity key updatedVal)
-    lift $ publishLiveEvent $! LiveEvent
+    lift $ publishLiveEvent $! broadcastWithBalances
       (LiveMessageOfferChanged offerInfo)
       (changedBalance personUUIDV ecredited)
     case ecredited of

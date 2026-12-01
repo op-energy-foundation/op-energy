@@ -62,7 +62,7 @@ import           OpEnergy.Offer.Server.V1.PlatformStats
 import qualified OpEnergy.Offer.Server.V1.NotificationClient
                  as NotificationClient
 import           OpEnergy.Offer.Server.V1.LiveEvent
-                 ( LiveEvent(..)
+                 ( broadcastWithBalances
                  , changedBalance
                  )
 import           OpEnergy.Offer.Server.V1.WebSocketService
@@ -327,7 +327,7 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
                   )
             -- sent to every connection, so without yourRole. No chain tip is
             -- needed: a settled contract's confirmations don't depend on it
-            lift $ publishLiveEvent $! LiveEvent
+            lift $ publishLiveEvent $! broadcastWithBalances
               (LiveMessageContractSettled
                 (contractInfoFromEntity Nothing Nothing
                   (Entity contractId settledContract))

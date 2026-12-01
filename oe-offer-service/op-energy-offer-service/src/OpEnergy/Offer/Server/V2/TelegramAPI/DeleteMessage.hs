@@ -46,7 +46,7 @@ import           OpEnergy.Offer.Server.V1.Config
                  ( Config(..)
                  , TelegramBotToken(..)
                  )
-import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
+import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.TelegramMessage
                  ( EntityField(..)
                  , markTelegramMessageDeletedTx
@@ -166,12 +166,8 @@ deleteMessage messageIdV token =
       -- reader matching this against the feed would miss a message, which
       -- was asked about under a spelling of its own -- "0004211" for
       -- 4211, say
-      $ lift $ publishLiveEvent $! LiveEvent
-          { liveEventMessage =
-              LiveMessageTelegramDeleted
-                (TelegramMessageID (tshow messageId'))
-          , liveEventBalances = []
-          }
+      $ lift $ publishLiveEvent $! broadcast
+          (LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId')))
   return NoContent
   where
     -- telegram says so in words rather than in a code of its own: every
