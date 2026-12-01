@@ -33,6 +33,12 @@ import qualified Data.ByteString.Short as BS (fromShort)
 import           Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TE
+import           Data.Text.Show (tshow)
+import           Servant.Client
+                 ( ClientError(..)
+                 )
+import           Servant.Client.Core (responseStatusCode)
+import           Network.HTTP.Types.Status (statusCode)
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
@@ -93,7 +99,8 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
   eresult <- liftIO $! E.handle onConnectException $ do
     eclientResult <- Client.withClientEither url
       (Client.createNotification secret request)
-    return $! either (Left . Text.pack . show) (const (Right ())) eclientResult
+    return $! either (Left . describeClientError) (const (Right ()))
+      eclientResult
   case eresult of
     Right () -> return ()
     Left err -> runLogging $ $(logError) $ Text.concat
@@ -106,7 +113,7 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
       ]
   where
     onConnectException :: SomeException -> IO (Either Text ())
-    onConnectException err = return $! Left (Text.pack (show err))
+    onConnectException err = return $! Left (describeException err)
 
 -- | tells the given account about one of its offers.
 --
@@ -160,3 +167,35 @@ notifyAboutContract person offerId contractId kindV titleV bodyV =
 whenCredited :: Applicative f => Either e a -> f () -> f ()
 whenCredited (Left _) _ = pure ()
 whenCredited (Right _) act = act
+
+-- | describes a failed call by its status alone.
+--
+-- Never the ClientError itself and never the exception. A
+-- 'FailureResponse' carries the request it was made from, whose headers
+-- carry X-Internal-Service-Secret -- the secret, which also authorises a
+-- balance adjustment -- and showing either would write it into this
+-- service's log. What is left is enough for the one thing this log line
+-- is for: telling an account service, which refused, from one, which
+-- could not be reached.
+describeClientError :: ClientError -> Text
+describeClientError (FailureResponse _ response) =
+  "the account service answered "
+  <> tshow (statusCode (responseStatusCode response))
+describeClientError (DecodeFailure _ _) =
+  "the account service's answer could not be read"
+describeClientError (UnsupportedContentType _ _) =
+  "the account service answered in an unexpected format"
+describeClientError (InvalidContentTypeHeader _) =
+  "the account service answered in an unexpected format"
+describeClientError (ConnectionError _) =
+  "could not reach the account service"
+
+-- | describes an exception from a call without repeating it.
+--
+-- An exception thrown out of a client call carries the request too --
+-- http-client's own exceptions hold it -- so nothing of the exception is
+-- written. What it would add is the reason the connection failed, and a
+-- notification, which did not reach the account service, is already the
+-- whole of what this log line has to say.
+describeException :: SomeException -> Text
+describeException _ = "could not reach the account service"
