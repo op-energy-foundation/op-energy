@@ -75,7 +75,10 @@ import           OpEnergy.Offer.Server.V1.Telegram.Client
                  )
 import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
-import           OpEnergy.Offer.Server.V1.WebSocketService (publishLiveEvent)
+import           OpEnergy.Offer.Server.V1.WebSocketService
+                 ( publishLiveEvent
+                 , withTelegramChatOrderE
+                 )
 import           Data.OpEnergy.Offer.API.V1.LiveMessage (LiveMessage(..))
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID(..)
@@ -305,25 +308,29 @@ pollOnce token chatId' =
           -- service does not follow: leaving a gap would have telegram
           -- send them again on every poll, forever
           newOffset = maximum (map updateId updates)
-      (stored, connected) <- ExceptT
-        $ withDBTransaction "V1.TelegramMirror.pollOnce.store" $ do
-            written <- mapM store mirrored
-            redeemed <- mapM (redeem now) connectAttempts
-            advancePollStateTx chatId' newOffset now
-            return $! (catMaybes written, redeemed)
-      lift $ do
-          mapM_ (tell token (manager, apiURL)) connected
-          -- after the transaction, never inside it: a connection told
-          -- about a message, which the transaction then failed to
-          -- write, would be told about something nobody can read
-          --
-          -- published without withLiveEventOrder, which serialises
-          -- changes of offers, contracts and balances so a connection
-          -- never sees an older one after a newer. The chat is none of
-          -- those and orders itself by the group's own message ids, and
-          -- taking that lock would make a slow poll hold up accepting
-          -- an offer
-          mapM_ announce stored
+      -- the write and the announcing of it under one lock, which the
+      -- moderator's delete takes as well: it writes its own row and
+      -- publishes chat.deleted the same way, and interleaved the two put
+      -- a message on a connection after the deletion of it -- text, which
+      -- has been removed, coming back. The message ids cannot order them,
+      -- as both name the same message
+      --
+      -- telegram's own calls stay outside it: the poll above holds a
+      -- request open for as long as it is configured to, and 'tell' is a
+      -- send to telegram
+      connected <- withTelegramChatOrderE $ do
+        (stored, redeemed) <- ExceptT
+          $ withDBTransaction "V1.TelegramMirror.pollOnce.store" $ do
+              rows <- mapM store mirrored
+              claimed <- mapM (redeem now) connectAttempts
+              advancePollStateTx chatId' newOffset now
+              return $! (catMaybes rows, claimed)
+        -- after the transaction, never inside it: a connection told
+        -- about a message, which the transaction then failed to write,
+        -- would be told about something nobody can read
+        lift $ mapM_ announce stored
+        return redeemed
+      lift $ mapM_ (tell token (manager, apiURL)) connected
       return $! length updates
   where
     redeem now (privateChatId, senderId', code) = do

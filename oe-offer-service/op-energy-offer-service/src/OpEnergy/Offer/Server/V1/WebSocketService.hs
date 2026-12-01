@@ -8,6 +8,8 @@ module OpEnergy.Offer.Server.V1.WebSocketService
   , publishLiveEvent
   , withLiveEventOrder
   , withLiveEventOrderE
+  , withTelegramChatOrder
+  , withTelegramChatOrderE
   ) where
 
 import           Control.Monad (forever, forM_, when)
@@ -120,6 +122,42 @@ withLiveEventOrderE
   => ExceptT e (AppT IO) a
   -> ExceptT e (AppT m) a
 withLiveEventOrderE = ExceptT . withLiveEventOrder . runExceptT
+
+-- | Runs the given part of a change of the mirrored chat -- the part, which
+-- writes it and publishes its live event -- while no other such part runs.
+--
+-- Two things change the chat: the mirror, which follows the group, and a
+-- moderator's delete. Each writes its row and then publishes what it
+-- wrote, and without this the two interleave: the mirror can commit a
+-- message, be descheduled before announcing it, and have the delete commit
+-- and publish 'chat.deleted' first -- so the message arrives after the
+-- deletion and a connection puts back text, which has been removed.
+--
+-- The message ids cannot sort that out, which is why a lock is needed and
+-- not an ordering rule: both events name the same message, so the id says
+-- they are about one thing and nothing about which came later.
+--
+-- Its own lock and not 'withLiveEventOrder': what the chat has to be
+-- ordered against is the chat, and taking the lock, which offers,
+-- contracts and balances take, would have a slow poll of the group hold up
+-- accepting an offer.
+--
+-- Telegram's own calls stay outside it. The poll holds a request open for
+-- as long as it is configured to, and a delete asks telegram first and
+-- only writes once telegram has agreed, so holding this across either
+-- would serialise the chat behind a network round trip. Must not be
+-- nested: the lock is not reentrant.
+withTelegramChatOrder :: MonadIO m => AppT IO a -> AppT m a
+withTelegramChatOrder change = do
+  state@State{ telegramChatOrder = telegramChatOrderV } <- ask
+  liftIO $ withLock telegramChatOrderV $ runAppT state change
+
+-- | 'withTelegramChatOrder' for a change, which can fail
+withTelegramChatOrderE
+  :: MonadIO m
+  => ExceptT e (AppT IO) a
+  -> ExceptT e (AppT m) a
+withTelegramChatOrderE = ExceptT . withTelegramChatOrder . runExceptT
 
 -- | This procedure is the mainloop of every websocket connection, which:
 --

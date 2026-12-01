@@ -44,7 +44,10 @@ import           OpEnergy.Offer.Server.V1.TelegramMessage
                  )
 import qualified OpEnergy.Offer.Server.V1.Telegram.Client as Telegram
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
-import           OpEnergy.Offer.Server.V1.WebSocketService (publishLiveEvent)
+import           OpEnergy.Offer.Server.V1.WebSocketService
+                 ( publishLiveEvent
+                 , withTelegramChatOrderE
+                 )
 import           OpEnergy.Offer.Server.V2.TelegramAPI.CheckModerator
                  ( checkModerator)
 import           OpEnergy.Error
@@ -91,7 +94,12 @@ deleteMessage messageIdV token =
   -- copy marked, so the feed never hides what the group still shows
   -- an unreachable telegram, or one answering with a status, is an outage
   -- rather than a refusal and is reported as one
-  response <- ExceptT $ liftIO $ Telegram.withTelegram manager apiURL
+  -- withTelegramSaying and not withTelegram: telegram refuses with a 4xx
+  -- and its reason in the body, and the reason is the whole of what the
+  -- branch below decides on. withTelegram would answer the status alone,
+  -- so every refusal -- the old message included -- would arrive here as
+  -- an outage and the 409 could never be reached
+  response <- ExceptT $ liftIO $ Telegram.withTelegramSaying manager apiURL
     $ Telegram.deleteMessage
         (Telegram.BotPath (unTelegramBotToken botToken))
         (Telegram.ChatMessageRequest chatId' messageId')
@@ -109,17 +117,28 @@ deleteMessage messageIdV token =
           throwE telegramMessageNotDeletable
       | otherwise -> throwE err
   now <- getCurrentTimeDB
-  ExceptT $ withDBTransaction "V2.TelegramAPI.DeleteMessage"
-    $ markTelegramMessageDeletedTx chatId' messageId' moderatorUUID now
-  -- built from the number rather than from the text, which arrived: every
-  -- other producer of a message id spells it that way, and a reader
-  -- matching this against the feed would miss a message, which was asked
-  -- about under a spelling of its own -- "0004211" for 4211, say
-  lift $ publishLiveEvent $! LiveEvent
-    { liveEventMessage =
-        LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId'))
-    , liveEventBalances = []
-    }
+  -- the write and the announcing of it under the lock the mirror takes as
+  -- well: the mirror writes a message or an edit and publishes it the same
+  -- way, and interleaved the two put that message on a connection after
+  -- this deletion of it, which would restore text a moderator has removed.
+  -- The message ids cannot order them, as both name the same message
+  --
+  -- telegram's call above stays outside it: this asks telegram first and
+  -- only marks the copy once telegram has agreed, and holding a lock
+  -- across that round trip would serialise the chat behind it
+  withTelegramChatOrderE $ do
+    ExceptT $ withDBTransaction "V2.TelegramAPI.DeleteMessage"
+      $ markTelegramMessageDeletedTx chatId' messageId' moderatorUUID now
+    -- built from the number rather than from the text, which arrived:
+    -- every other producer of a message id spells it that way, and a
+    -- reader matching this against the feed would miss a message, which
+    -- was asked about under a spelling of its own -- "0004211" for 4211,
+    -- say
+    lift $ publishLiveEvent $! LiveEvent
+      { liveEventMessage =
+          LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId'))
+      , liveEventBalances = []
+      }
   return NoContent
   where
     -- telegram says so in words rather than in a code of its own: every
