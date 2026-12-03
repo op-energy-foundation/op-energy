@@ -45,7 +45,8 @@ import           OpEnergy.Offer.Server.V1.Offer
 import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.OfferService(isOfferAcceptableAt)
 import           OpEnergy.Offer.Server.V1.LiveEvent
-                   ( LiveEvent(..)
+                   ( broadcastWithBalances
+                   , broadcast
                    )
 import           OpEnergy.Offer.Server.V1.WebSocketService
                    ( publishLiveEvent
@@ -232,15 +233,14 @@ accept idText token =
       Just contractKey -> do
         let contractEntity = Entity contractKey contractRow
         -- sent to every connection, so without yourRole
-        lift $ publishLiveEvent $! LiveEvent
+        lift $ publishLiveEvent $! broadcastWithBalances
           (LiveMessageContractCreated
             (contractInfoFromEntity Nothing (Just tip) contractEntity)
           )
           -- the maker's balance does not change on accept
           [(takerUUIDV, takerBalance)]
-        lift $ publishLiveEvent $! LiveEvent
+        lift $ publishLiveEvent $! broadcast
           (LiveMessageOfferChanged (offerInfoFromEntity (Entity key acceptedVal)))
-          []
         return contractEntity
 
   -- both sides are told after the accept has landed and its events are

@@ -43,6 +43,9 @@ import           OpEnergy.Account.Server.V1.LedgerEntry
                  ( migrateLedgerEntry
                  )
 import           OpEnergy.Account.Server.V1.WalletInvoiceReservation
+import           OpEnergy.Account.Server.V1.ModerationLog
+                 ( migrateModerationLog
+                 )
 import           OpEnergy.Account.Server.V1.Notification
                  ( migrateNotification
                  )
@@ -83,6 +86,7 @@ getConnection config = do
     printMigration migrateAccount
     printMigration migrateLedgerEntry
     printMigration migrateNotification
+    printMigration migrateModerationLog
     printMigration migrateWalletPayment
     printMigration migrateWalletInvoiceReservation
     printMigration migrateBlockTimeStrike
@@ -98,6 +102,11 @@ getConnection config = do
     -- creates the table an account's notifications are kept in, for both
     -- new and existing DBs
     runMigration migrateNotification
+
+    -- the log of what a moderator has done. The module has been in the
+    -- tree unbuilt; the ban is the action it was written for, so it is
+    -- built and migrated here, where something finally writes to it
+    runMigration migrateModerationLog
 
     -- an account's wallet history reads its entries by person_id, newest
     -- first, and persistent creates no index for a foreign key. Without

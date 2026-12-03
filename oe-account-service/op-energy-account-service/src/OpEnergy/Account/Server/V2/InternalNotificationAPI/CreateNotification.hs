@@ -96,4 +96,7 @@ createNotification secret request =
           , notificationCreatedAt = now
           }
     lift $ insert_ row
-    return $! CreateNotificationResult notificationUUID
+    -- the stored row goes back, not only its identifier: the caller
+    -- announces it over its websocket, and what a client is shown should
+    -- be what this wrote rather than the same parts assembled again
+    return $! CreateNotificationResult (notificationInfoFromRow row)

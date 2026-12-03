@@ -38,7 +38,7 @@ import           OpEnergy.Offer.Server.V1.OfferService
                    , notAcceptableAtFilter
                    )
 import           OpEnergy.Offer.Server.V1.LiveEvent
-                   ( LiveEvent(..)
+                   ( broadcastWithBalances
                    , changedBalance
                    )
 import           OpEnergy.Offer.Server.V1.WebSocketService
@@ -79,7 +79,7 @@ expireStaleOffers tipHeight =
           profileBadRequestHitBranch = lift $ profile "badRequest" $! return Nothing
         Right mclosedV -> do
           forM_ mclosedV $ \(offerVal, _refunded, ecredited) ->
-            lift $ publishLiveEvent $! LiveEvent
+            lift $ publishLiveEvent $! broadcastWithBalances
               (LiveMessageOfferChanged
                 (offerInfoFromEntity (Entity offerId offerVal)))
               (changedBalance (offerPersonUUID offerVal) ecredited)

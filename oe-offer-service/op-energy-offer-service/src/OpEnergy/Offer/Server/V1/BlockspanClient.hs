@@ -42,7 +42,7 @@ import           OpEnergy.Offer.Server.V1.Class
                  , runLogging
                  )
 import           OpEnergy.Offer.Server.V1.Config (Config(..))
-import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
+import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.WebSocketService (publishLiveEvent)
 import           OpEnergy.Error (CallstackError, blockspanRequestFailed)
 
@@ -132,7 +132,7 @@ handleMessage
       ( "handleMessage: publishing block.new: height " <> tshow tipHeight
       <> ", mediantime " <> maybe "unknown" tshow mmediantime
       )
-    publishLiveEvent $! LiveEvent (LiveMessageBlockNew tipHeight mmediantime) []
+    publishLiveEvent $! broadcast (LiveMessageBlockNew tipHeight mmediantime)
 
 -- | mediantime of the given tip header, if it is the header of the block at
 -- the given height. Blockspan service keeps sending the previous tip's
