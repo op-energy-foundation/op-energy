@@ -16,6 +16,7 @@ import           Servant
 
 import           Data.OpEnergy.Account.API.V2
                  ( AccountV2API
+                 , AccountV2InternalAPI
                  , AccountV2MockAPI
                  , AccountV2PublicAPI
                  )
@@ -43,6 +44,10 @@ import           Data.OpEnergy.Account.API.V2.SecretAPI
 import           Data.OpEnergy.Account.API.V2.AdminAPI (AdminAPI)
 import           Data.OpEnergy.Account.API.V2.WhoAmIAPI (WhoAmIAPI)
 import           Data.OpEnergy.Account.API.V2.InternalBalanceAPI (InternalBalanceAPI)
+import           Data.OpEnergy.Account.API.V2.InternalNotificationAPI
+                 ( InternalNotificationAPI
+                 )
+import           Data.OpEnergy.Account.API.V2.NotificationAPI (NotificationAPI)
 import           OpEnergy.Account.Server.V1.Class
                  ( AppT
                  )
@@ -63,6 +68,10 @@ import qualified OpEnergy.Account.Server.V2.WhoAmIAPI
                  as WhoAmIAPIHandlers
 import qualified OpEnergy.Account.Server.V2.InternalBalanceAPI
                  as InternalBalanceAPIHandlers
+import qualified OpEnergy.Account.Server.V2.InternalNotificationAPI
+                 as InternalNotificationAPIHandlers
+import qualified OpEnergy.Account.Server.V2.NotificationAPI
+                 as NotificationAPIHandlers
 import qualified OpEnergy.Account.Server.V2.WalletAPI
                  as WalletAPIHandlers
 import qualified OpEnergy.Account.Server.V2.WalletMockAPI
@@ -75,8 +84,20 @@ accountServer
   :<|> ( accountMockServer
          :: ServerT AccountV2MockAPI (AppT Handler)
        )
-  :<|> ( InternalBalanceAPIHandlers.handlers
-         :: ServerT InternalBalanceAPI (AppT Handler)
+  :<|> ( accountInternalServer
+         :: ServerT AccountV2InternalAPI (AppT Handler)
+       )
+
+-- | handlers of the service-to-service endpoints, which nginx refuses
+-- from outside and which are left out of the swagger
+accountInternalServer :: ServerT AccountV2InternalAPI (AppT Handler)
+accountInternalServer
+  = ( InternalBalanceAPIHandlers.handlers
+      :: ServerT InternalBalanceAPI (AppT Handler)
+    )
+
+  :<|> ( InternalNotificationAPIHandlers.handlers
+         :: ServerT InternalNotificationAPI (AppT Handler)
        )
 
 -- | handlers of the mock wallet, which are served but not published in the
@@ -121,4 +142,8 @@ accountPublicServer
 
   :<|> ( AdminAPIHandlers.handlers
          :: ServerT AdminAPI (AppT Handler)
+       )
+
+  :<|> ( NotificationAPIHandlers.handlers
+         :: ServerT NotificationAPI (AppT Handler)
        )

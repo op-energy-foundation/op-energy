@@ -35,6 +35,7 @@ module OpEnergy.Error
   , catchBadRequest
   , notAModerator
   , telegramMessageNotDeletable
+  , telegramMessageNotMirrored
   , telegramNotConfigured
   ) where
 
@@ -65,6 +66,7 @@ data BadRequestError
   | CannotAcceptOwnOffer
   | NotAModerator
   | TelegramMessageNotDeletable
+  | TelegramMessageNotMirrored
 instance Show BadRequestError where
   show AuthenticationFailure = "authentication failure"
   show (InvalidRequest reason) = Text.unpack reason
@@ -80,6 +82,9 @@ instance Show BadRequestError where
   show TelegramMessageNotDeletable =
     "telegram will not delete this message any more, which is why it is\
     \ still shown here: it has to be removed in telegram itself"
+  show TelegramMessageNotMirrored =
+    "this chat is not showing that message, so there is nothing here to\
+    \ remove"
 
 data InternalError
   = Unspecified Text
@@ -183,6 +188,9 @@ notAModerator :: CallstackError
 notAModerator = CallstackError "" $! BadRequest NotAModerator
 telegramMessageNotDeletable :: CallstackError
 telegramMessageNotDeletable = CallstackError "" $! BadRequest TelegramMessageNotDeletable
+telegramMessageNotMirrored :: CallstackError
+telegramMessageNotMirrored =
+  CallstackError "" $! BadRequest TelegramMessageNotMirrored
 offerNotOpen :: CallstackError
 offerNotOpen = CallstackError "" $! BadRequest OfferNotOpen
 offerFilled :: CallstackError

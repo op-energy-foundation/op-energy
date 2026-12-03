@@ -73,6 +73,13 @@ data State = State
     -- ^ held by every change of offers, contracts or balances while it is
     -- made and its live events are published, see
     -- 'OpEnergy.Offer.Server.V1.WebSocketService.withLiveEventOrder'
+  , telegramChatOrder :: TMVar ()
+    -- ^ held by every change of the mirrored chat while it is made and its
+    -- live event is published, see
+    -- 'OpEnergy.Offer.Server.V1.WebSocketService.withTelegramChatOrder'.
+    -- Its own lock and not 'liveEventOrder': the chat has to be ordered
+    -- against the chat, and taking the lock, which offers and balances
+    -- take, would have a slow poll of the group hold up accepting an offer
   , telegramManager :: Manager
     -- ^ the connection manager every telegram call shares. Built here even
     -- where no telegram group is configured, as it costs nothing unused
@@ -92,6 +99,7 @@ defaultState config metrics logFunc offerDBPool = do
   liveEventsV <- liftIO $ TChan.newBroadcastTChanIO
   liveEventSeqV <- liftIO $ TVar.newTVarIO 0
   liveEventOrderV <- liftIO $ TMVar.newTMVarIO ()
+  telegramChatOrderV <- liftIO $ TMVar.newTMVarIO ()
   telegramManagerV <- liftIO $ newTelegramManager
     (fromPositive (configTelegramPollTimeoutSecs config))
   return $ State
@@ -105,6 +113,7 @@ defaultState config metrics logFunc offerDBPool = do
     , liveEvents = liveEventsV
     , liveEventSeq = liveEventSeqV
     , liveEventOrder = liveEventOrderV
+    , telegramChatOrder = telegramChatOrderV
     , telegramManager = telegramManagerV
     , callStack = ""
     }

@@ -32,8 +32,14 @@ newtype UUID a = UUID { unUUID:: ShortByteString}
 
 instance ToJSON (UUID a) where
   toJSON (UUID s) = toJSON $! TE.decodeUtf8 $! BS.fromShort s
+-- | a uuid arriving in a JSON body is checked as it is read, for the
+-- reason the 'FromHttpApiData' instance below gives: 'verifyUUID' calls
+-- 'error', and a bad uuid read with it is a thunk, which blows up
+-- wherever it is first forced -- inside a DB transaction, as a rule --
+-- and is answered with a 500 for what is a caller sending a malformed
+-- identifier.
 instance FromJSON (UUID a) where
-  parseJSON = withText "UUID" $ pure . verifyUUID
+  parseJSON = withText "UUID" $ either (fail . T.unpack) pure . everifyUUID
 instance Show a => ToSchema (UUID a) where
   declareNamedSchema proxy = genericDeclareNamedSchema defaultSchemaOptions proxy
     & mapped.schema.description ?~ (T.unlines
@@ -49,9 +55,14 @@ instance ToParamSchema (UUID a) where
   toParamSchema _ = mempty
     & type_ ?~ SwaggerString
     & format ?~ (TE.decodeUtf8 $ BS.fromShort $ unUUID defaultUUID)
+-- | a uuid arriving from outside is checked, and a bad one is refused as
+-- a bad request. 'verifyUUID' calls 'error' instead, which servant cannot
+-- see: the thunk it returns is forced further in, where it is caught as
+-- an unexpected exception and answered with a 500 -- for what is only a
+-- caller mistyping an identifier
 instance FromHttpApiData (UUID a) where
-  parseUrlPiece t = Right (verifyUUID t)
-  parseQueryParam t = Right (verifyUUID t)
+  parseUrlPiece = everifyUUID
+  parseQueryParam = everifyUUID
 
 
 generateRandomUUID :: IO (UUID a)
@@ -70,11 +81,15 @@ instance PersistFieldSql (UUID a) where
 everifyUUID:: Text-> Either Text (UUID a)
 everifyUUID raw =
   case () of
-    _ | T.length limitedSize /= 64 -> Left "UUID: wrong size"
-    _ | not (T.all isAlphaNum limitedSize ) -> Left "UUID: should be alpha num"
-    _ -> Right (UUID $! BS.toShort $! TE.encodeUtf8 limitedSize)
+    -- the whole of what arrived has to be a uuid. Measured before it is
+    -- cut to 64, as cutting first accepts a longer string as its own
+    -- prefix: two different identifiers, one of them somebody else's,
+    -- would read as the same uuid
+    _ | T.length raw /= 64 -> Left "UUID: wrong size"
+    _ | not (T.all isAlphaNum sized) -> Left "UUID: should be alpha num"
+    _ -> Right (UUID $! BS.toShort $! TE.encodeUtf8 sized)
   where
-    limitedSize = T.copy $! T.take 64 raw
+    sized = T.copy raw
 
 mverifyUUID:: Text-> Maybe (UUID a)
 mverifyUUID raw =

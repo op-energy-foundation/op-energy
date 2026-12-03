@@ -75,7 +75,11 @@ import           OpEnergy.Offer.Server.V1.Telegram.Client
                  )
 import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
-import           OpEnergy.Offer.Server.V1.WebSocketService (publishLiveEvent)
+import           OpEnergy.Offer.Server.V1.WebSocketService
+                 ( publishLiveEvent
+                 , withTelegramChatOrder
+                 , withTelegramChatOrderE
+                 )
 import           Data.OpEnergy.Offer.API.V1.LiveMessage (LiveMessage(..))
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID(..)
@@ -305,25 +309,29 @@ pollOnce token chatId' =
           -- service does not follow: leaving a gap would have telegram
           -- send them again on every poll, forever
           newOffset = maximum (map updateId updates)
-      (stored, connected) <- ExceptT
-        $ withDBTransaction "V1.TelegramMirror.pollOnce.store" $ do
-            written <- mapM store mirrored
-            redeemed <- mapM (redeem now) connectAttempts
-            advancePollStateTx chatId' newOffset now
-            return $! (catMaybes written, redeemed)
-      lift $ do
-          mapM_ (tell token (manager, apiURL)) connected
-          -- after the transaction, never inside it: a connection told
-          -- about a message, which the transaction then failed to
-          -- write, would be told about something nobody can read
-          --
-          -- published without withLiveEventOrder, which serialises
-          -- changes of offers, contracts and balances so a connection
-          -- never sees an older one after a newer. The chat is none of
-          -- those and orders itself by the group's own message ids, and
-          -- taking that lock would make a slow poll hold up accepting
-          -- an offer
-          mapM_ announce stored
+      -- the write and the announcing of it under one lock, which the
+      -- moderator's delete takes as well: it writes its own row and
+      -- publishes chat.deleted the same way, and interleaved the two put
+      -- a message on a connection after the deletion of it -- text, which
+      -- has been removed, coming back. The message ids cannot order them,
+      -- as both name the same message
+      --
+      -- telegram's own calls stay outside it: the poll above holds a
+      -- request open for as long as it is configured to, and 'tell' is a
+      -- send to telegram
+      connected <- withTelegramChatOrderE $ do
+        (stored, redeemed) <- ExceptT
+          $ withDBTransaction "V1.TelegramMirror.pollOnce.store" $ do
+              rows <- mapM store mirrored
+              claimed <- mapM (redeem now) connectAttempts
+              advancePollStateTx chatId' newOffset now
+              return $! (catMaybes rows, claimed)
+        -- after the transaction, never inside it: a connection told
+        -- about a message, which the transaction then failed to write,
+        -- would be told about something nobody can read
+        lift $ mapM_ announce stored
+        return redeemed
+      lift $ mapM_ (tell token (manager, apiURL)) connected
       return $! length updates
   where
     redeem now (privateChatId, senderId', code) = do
@@ -490,25 +498,39 @@ reconcileDeletions state token chatId' = do
       -- the DB's clock, not this process's: a stored time has to agree
       -- with what a later read of it returns
       goneAt <- runAppT state getCurrentTimeDB
-      mdone <- runAppT state
-        $ withDBTransaction "V1.TelegramMirror.reconcileDeletions.hide"
-        $ markTelegramMessageGoneTx chatId' messageId' goneAt
+      -- the third writer of the chat, so it takes the same lock as the
+      -- poll and the moderator's delete: it marks a row and announces
+      -- what it marked, and interleaved with the poll the deletion is
+      -- published before a message, which was already committed, so a
+      -- reader would be shown text the group no longer has. The probe of
+      -- telegram above stays outside the lock
+      mdone <- runAppT state $ withTelegramChatOrder $ do
+        edone <- withDBTransaction
+          "V1.TelegramMirror.reconcileDeletions.hide"
+          $ markTelegramMessageGoneTx chatId' messageId' goneAt
+        -- announced only where a row changed: a message, which a
+        -- moderator had already removed, is not news and announcing it
+        -- again would say it twice
+        case edone of
+          Right changed | changed > 0 -> publishLiveEvent $! LiveEvent
+            { liveEventMessage =
+                LiveMessageTelegramDeleted
+                  (TelegramMessageID (tshow messageId'))
+            , liveEventBalances = []
+            }
+          _ -> return ()
+        return edone
       case mdone of
         Left err -> runAppT state $ runLogging $ $(logWarn)
           ( "reconcileDeletions: message " <> tshow messageId'
           <> " has gone from the group but could not be marked as removed: "
           <> describeError err
           )
-        Right () -> do
-          runAppT state $ publishLiveEvent $! LiveEvent
-            { liveEventMessage =
-                LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId'))
-            , liveEventBalances = []
-            }
-          runAppT state $ runLogging $ $(logInfo)
-            ( "reconcileDeletions: message " <> tshow messageId'
-            <> " was removed in telegram and is no longer shown"
-            )
+        Right 0 -> return ()
+        Right _ -> runAppT state $ runLogging $ $(logInfo)
+          ( "reconcileDeletions: message " <> tshow messageId'
+          <> " was removed in telegram and is no longer shown"
+          )
 
 -- | asks telegram, now and then, whether the bot is still in the group.
 --

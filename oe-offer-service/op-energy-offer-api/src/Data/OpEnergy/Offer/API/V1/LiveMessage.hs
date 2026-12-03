@@ -172,6 +172,8 @@ instance ToSchema SequencedMessage where
     contractSchema <- declareSchemaRef (Proxy :: Proxy ContractInfo)
     heightSchema   <- declareSchemaRef (Proxy :: Proxy BlockHeight)
     balanceSchema  <- declareSchemaRef (Proxy :: Proxy Word64)
+    chatMessageSchema  <- declareSchemaRef (Proxy :: Proxy TelegramMessageInfo)
+    messageIdSchema    <- declareSchemaRef (Proxy :: Proxy TelegramMessageID)
     return $! NamedSchema (Just "SequencedMessage") $ mempty
       & type_ ?~ SwaggerObject
       & description ?~ Text.unwords
@@ -180,7 +182,9 @@ instance ToSchema SequencedMessage where
         , "carries: offer.created and offer.changed carry offer,"
         , "contract.created and contract.settled carry contract,"
         , "block.new carries height and mediantime,"
-        , "my.balance carries balance, and"
+        , "my.balance carries balance,"
+        , "chat.message and chat.edited carry message,"
+        , "chat.deleted carries messageId, and"
         , "hello and pong carry nothing else."
         , "seq numbers the notifications sent to every connection, so a gap"
         , "in the numbers means that one was missed. The messages sent to"
@@ -206,6 +210,9 @@ instance ToSchema SequencedMessage where
               , "contract.settled"
               , "block.new"
               , "my.balance"
+              , "chat.message"
+              , "chat.edited"
+              , "chat.deleted"
               , "pong"
               ]
           )
@@ -214,6 +221,8 @@ instance ToSchema SequencedMessage where
         , ( "height", heightSchema )
         , ( "mediantime", optionalNumber )
         , ( "balance", balanceSchema )
+        , ( "message", chatMessageSchema )
+        , ( "messageId", messageIdSchema )
         ]
       & required .~
         [ "type"
