@@ -38,6 +38,7 @@ import           OpEnergy.Offer.Server.V2 (offerServer)
 import           OpEnergy.Offer.Server.V1.WebSocketService (webSocketConnection)
 import qualified OpEnergy.Offer.Server.V2.Expiry as Expiry
 import qualified OpEnergy.Offer.Server.V2.Settlement as Settlement
+import qualified OpEnergy.Offer.Server.V2.Confirming as Confirming
 
 -- required by prometheus-client
 instance MonadMonitor (LoggingT IO)
@@ -123,6 +124,24 @@ schedulerMainLoop = do
         Right settledCount
           | settledCount > 0 -> runLogging $ $(logDebug)
             (tshow settledCount <> " contract(s) settled at tip " <> tshow tip)
+          | otherwise -> return ()
+      -- after settlement, so a contract, which reached its target block
+      -- and its sixth confirmation between two ticks, is settled rather
+      -- than announced as confirming and settled in the same breath
+      econfirmingCount <- Confirming.notifyConfirmingContracts tip
+      case econfirmingCount of
+        -- as with the sweeps above: the tick is over either way and the
+        -- next one runs this sweep again
+        Left err -> runLogging $ $(logError)
+          ( "schedulerMainLoop: the confirming sweep failed at tip "
+          <> tshow tip <> ", the next tick runs it again: "
+          <> describeError err
+          )
+        Right confirmingCount
+          | confirmingCount > 0 -> runLogging $ $(logDebug)
+            ( tshow confirmingCount
+            <> " contract(s) started confirming at tip " <> tshow tip
+            )
           | otherwise -> return ()
   liftIO $ threadDelay ((fromPositive delaySecs) * 1000000)
   schedulerMainLoop

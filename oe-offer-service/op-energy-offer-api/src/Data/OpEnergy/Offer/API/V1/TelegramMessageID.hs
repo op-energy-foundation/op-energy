@@ -66,10 +66,23 @@ everifyTelegramMessageID raw = case telegramMessageNumber raw of
 -- names no message, reaches telegram and comes back as a refusal, which
 -- reads as a message too old to delete -- a different thing entirely.
 telegramMessageNumber :: Text -> Maybe Int64
-telegramMessageNumber raw = case readMaybe (Text.unpack raw) :: Maybe Integer of
-  Just n
-    | n > 0 && n <= fromIntegral (maxBound :: Int64) -> Just $! fromIntegral n
-  _ -> Nothing
+telegramMessageNumber raw
+  -- the length first, before anything is read as a number. This is a
+  -- query parameter of the feed, which anybody may call, and an Integer
+  -- is arbitrary precision: a megabyte of digits would otherwise be read
+  -- in full, and the number built from it held, just to be refused for
+  -- being too large. No id telegram ever issues is longer than an Int64
+  -- can be written, so the bound costs nothing real: it also refuses an
+  -- id padded with leading zeros past that length, and nothing, which
+  -- produces one of these, writes them that way
+  | Text.length raw > maxDigits = Nothing
+  | otherwise = case readMaybe (Text.unpack raw) :: Maybe Integer of
+      Just n
+        | n > 0 && n <= fromIntegral (maxBound :: Int64) ->
+            Just $! fromIntegral n
+      _ -> Nothing
+  where
+    maxDigits = length (show (maxBound :: Int64))
 
 -- | the id as the number telegram speaks in, where it is one.
 --

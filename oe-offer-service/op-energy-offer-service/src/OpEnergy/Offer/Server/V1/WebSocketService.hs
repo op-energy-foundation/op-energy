@@ -1,5 +1,6 @@
-{-- | Websocket with live notifications about offers, contracts, new blocks
- - and the authenticated account's balance, see
+{-- | Websocket with live notifications about offers, contracts, new blocks,
+ - and, for the connection's own account, its balance and the
+ - notifications written for it. See
  - 'Data.OpEnergy.Offer.API.V1.LiveMessage'.
  -}
 {-# LANGUAGE TemplateHaskell #-}
@@ -79,19 +80,33 @@ keepAlivePingSecs = 30
 sendTimeoutSecs :: Int
 sendTimeoutSecs = 30
 
--- | sends the given event to every websocket connection with the next
--- sequence number. The number is taken and the event is queued in one
--- transaction, so every connection receives the events in the order of
--- their numbers. Should be called only after the change has been committed
--- to the DB, and, for a change of offers, contracts or balances, inside the
--- change's 'withLiveEventOrder'
+-- | queues the given event for every websocket connection.
+--
+-- An event, which carries a message for everyone, takes the next sequence
+-- number; the number is taken and the event is queued in one transaction,
+-- so every connection receives those events in the order of their
+-- numbers. An event, which only carries payloads addressed to one account,
+-- takes no number: a client reads the numbers as a run with no holes in it
+-- and reloads everything it holds when it finds one, so a number spent on
+-- something sent to a single connection would read to every other client
+-- as a broadcast it had missed.
+--
+-- Should be called only after the change has been committed to the DB,
+-- and, for a change of offers, contracts or balances, inside the change's
+-- 'withLiveEventOrder'
 publishLiveEvent :: MonadIO m => LiveEvent -> AppT m ()
 publishLiveEvent event = do
   State{ liveEvents = liveEventsV, liveEventSeq = liveEventSeqV } <- ask
   liftIO $ STM.atomically $ do
-    seqNo <- (+ 1) <$> TVar.readTVar liveEventSeqV
-    TVar.writeTVar liveEventSeqV $! seqNo
-    TChan.writeTChan liveEventsV (seqNo, event)
+    mseqNo <- case liveEventMessage event of
+      -- reads no TVar, so a notification does not make every concurrent
+      -- broadcast retry its transaction
+      Nothing -> return Nothing
+      Just _ -> do
+        next <- (+ 1) <$> TVar.readTVar liveEventSeqV
+        TVar.writeTVar liveEventSeqV $! next
+        return (Just next)
+    TChan.writeTChan liveEventsV (mseqNo, event)
 
 -- | Runs the given part of a change of offers, contracts or balances -- the
 -- part, which changes them and publishes the change's live events -- while
@@ -183,6 +198,9 @@ webSocketConnection conn = do
       <*> TVar.readTVar currentUnconfirmedTipV
       <*> TVar.readTVar currentTipMediantimeV
     personV <- TVar.newTVarIO Nothing
+    -- the account of the connection is changed and is read while nothing,
+    -- which is addressed to it, is being sent, see 'forwardEvent'
+    accountLock <- TMVar.newTMVarIO ()
     sendLock <- TMVar.newTMVarIO ()
     let send :: SequencedMessage -> IO ()
         send message = do
@@ -203,8 +221,8 @@ webSocketConnection conn = do
         forM_ mtip $ \tip ->
           send (SequencedMessage Nothing (LiveMessageBlockNew tip mmediantime))
         Async.race_
-          (forever $ handleRequest state conn send personV)
-          (forever $ forwardEvent send personV eventsV)
+          (forever $ handleRequest state conn send accountLock personV)
+          (forever $ forwardEvent send accountLock personV eventsV)
     runAppT state $ runLogging $ $(logDebug)
       ( "webSocketConnection: connection closed: "
       <> either tshow (const "") eresult
@@ -215,9 +233,10 @@ handleRequest
   :: State
   -> WS.Connection
   -> (SequencedMessage -> IO ())
+  -> TMVar ()
   -> TVar (Maybe (AccountAPI.UUID AccountAPI.Person))
   -> IO ()
-handleRequest state conn send personV = do
+handleRequest state conn send accountLock personV = do
   (request :: BL.ByteString) <- WS.receiveData conn
   case Aeson.decode request of
     -- the request itself is not logged: an auth request carries an account
@@ -228,45 +247,75 @@ handleRequest state conn send personV = do
     Just LiveRequestPing -> send (SequencedMessage Nothing LiveMessagePong)
     -- the chain tip has already been sent when the connection opened
     Just LiveRequestInit -> return ()
-    Just (LiveRequestAuth token) -> authenticate state personV token
+    Just (LiveRequestAuth token) ->
+      authenticate state accountLock personV token
 
 -- | remembers the account of the given token, so the connection receives
--- 'LiveMessageMyBalance' for this account. If the account service can't
+-- what is addressed to this account -- 'LiveMessageMyBalance' and
+-- 'LiveMessageMyNotification'. If the account service can't
 -- verify the token, for any reason, the connection has no account anymore:
 -- it must not keep receiving notifications of a previous account after a
--- later auth, e.g. with a token, which a later login has invalidated
+-- later auth, e.g. with a token, which a later login has invalidated.
+--
+-- The account is changed while nothing, which is addressed to it, is being
+-- sent, so that holds for an event, which is already on its way, too, see
+-- 'forwardEvent'. The account service is asked before the lock is taken,
+-- so a slow answer does not hold up what the connection is being sent.
 authenticate
   :: State
+  -> TMVar ()
   -> TVar (Maybe (AccountAPI.UUID AccountAPI.Person))
   -> AccountAPI.AccountToken
   -> IO ()
-authenticate state personV token = runAppT state $ do
+authenticate state accountLock personV token = runAppT state $ do
   eperson <- AccountClient.verifyAccountToken token
   case eperson of
     Right (AccountV2.WhoAmIResult personUUIDV _displayName _balance _role) ->
-      liftIO $ STM.atomically $ TVar.writeTVar personV (Just personUUIDV)
+      liftIO $ setAccount (Just personUUIDV)
     Left err -> do
-      liftIO $ STM.atomically $ TVar.writeTVar personV Nothing
+      liftIO $ setAccount Nothing
       -- a warning, so an account service outage, which leaves connections
       -- without their account, is visible
       runLogging $ $(logWarn)
         ( "authenticate: token not verified, the connection has no account: "
         <> describeError err
         )
+  where
+    setAccount
+      :: Maybe (AccountAPI.UUID AccountAPI.Person)
+      -> IO ()
+    setAccount maccount = withLock accountLock
+      $ STM.atomically $ TVar.writeTVar personV maccount
 
--- | waits for the next live event and sends it to the frontend with its
--- sequence number, followed by 'LiveMessageMyBalance' if the event has
--- changed the balance of the connection's account
+-- | waits for the next live event and sends the connection what it is
+-- owed of it: the broadcast message with its sequence number, where the
+-- event has one, then whatever the event addressed to this connection's
+-- account -- its new balance, and any notification written for it
+--
+-- The account is read, and what is addressed to it is sent, while no auth
+-- request can change it. Otherwise an auth, which commits in between,
+-- leaves the connection being sent what the account before it was owed,
+-- which the Haddock of 'authenticate' says it must not be. The broadcast
+-- message is sent before the lock is taken, as it is owed to every
+-- account, so an auth request waits only behind what is addressed to one.
 forwardEvent
   :: (SequencedMessage -> IO ())
+  -> TMVar ()
   -> TVar (Maybe (AccountAPI.UUID AccountAPI.Person))
-  -> TChan (Word64, LiveEvent)
+  -> TChan (Maybe Word64, LiveEvent)
   -> IO ()
-forwardEvent send personV eventsV = do
-  ((seqNo, LiveEvent message balances), mperson) <- STM.atomically $ do
-    event <- TChan.readTChan eventsV
-    mperson <- TVar.readTVar personV
-    return (event, mperson)
-  send (SequencedMessage (Just seqNo) message)
-  forM_ (mperson >>= (`lookup` balances)) $ \(Sats balance) ->
-    send (SequencedMessage Nothing (LiveMessageMyBalance balance))
+forwardEvent send accountLock personV eventsV = do
+  (mseqNo, LiveEvent mmessage balances notifications) <-
+    STM.atomically $ TChan.readTChan eventsV
+  forM_ mmessage $ \message ->
+    send (SequencedMessage mseqNo message)
+  withLock accountLock $ do
+    mperson <- STM.atomically $ TVar.readTVar personV
+    forM_ (mperson >>= (`lookup` balances)) $ \(Sats balance) ->
+      send (SequencedMessage Nothing (LiveMessageMyBalance balance))
+    -- every notification this event wrote for this account, not only the
+    -- first: nothing publishes two of them today, but the field is a list
+    -- and a lookup would drop the rest in silence if anything ever did
+    forM_ [ n | (person, n) <- notifications, Just person == mperson ] $
+      \notification ->
+        send (SequencedMessage Nothing (LiveMessageMyNotification notification))

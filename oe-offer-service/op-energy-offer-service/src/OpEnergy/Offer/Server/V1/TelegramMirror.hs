@@ -73,7 +73,7 @@ import           OpEnergy.Offer.Server.V1.Telegram.Client
                  , senderDisplayNameOf
                  , withTelegram
                  )
-import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
+import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
 import           OpEnergy.Offer.Server.V1.WebSocketService
                  ( publishLiveEvent
@@ -84,7 +84,10 @@ import           Data.OpEnergy.Offer.API.V1.LiveMessage (LiveMessage(..))
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID(..)
                  )
-import           OpEnergy.Offer.Server.V1.TelegramLink (redeemLinkCodeTx)
+import           OpEnergy.Offer.Server.V1.TelegramLink
+                 ( opEnergyNamesTx
+                 , redeemLinkCodeTx
+                 )
 import           OpEnergy.Offer.Server.V1.TelegramMessage
                  ( TelegramGroupMessage(..)
                  , advancePollStateTx
@@ -96,6 +99,7 @@ import           OpEnergy.Offer.Server.V1.TelegramMessage
                  , telegramMessageInfoOf
                  , updateTelegramMessageBodyTx
                  )
+import qualified Data.Map.Strict as Map
 import           Data.OpEnergy.API.V1.Positive (fromPositive)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (ExceptT(..))
@@ -249,10 +253,15 @@ runTelegramMirror token chatId' = do
             <> " seconds"
             )
           threadDelay retryDelayMicroseconds
-        Left (err :: E.SomeException) -> do
+        -- the exception itself is not reported, for the reason
+        -- 'Telegram.Client.withTelegram' gives: an exception from a call
+        -- carries the request it was made from, and the request's URL
+        -- carries the bot token, so writing it here would put the token
+        -- in this log
+        Left (_err :: E.SomeException) -> do
           runAppT state $ runLogging $ $(logWarn)
-            ( "runTelegramMirror: unexpected failure: " <> tshow err
-            <> ", retrying in " <> tshow (retryDelayMicroseconds `div` 1000000)
+            ( "runTelegramMirror: unexpected failure, retrying in "
+            <> tshow (retryDelayMicroseconds `div` 1000000)
             <> " seconds"
             )
           threadDelay retryDelayMicroseconds
@@ -320,16 +329,25 @@ pollOnce token chatId' =
       -- request open for as long as it is configured to, and 'tell' is a
       -- send to telegram
       connected <- withTelegramChatOrderE $ do
-        (stored, redeemed) <- ExceptT
+        (stored, names, redeemed) <- ExceptT
           $ withDBTransaction "V1.TelegramMirror.pollOnce.store" $ do
               rows <- mapM store mirrored
               claimed <- mapM (redeem now) connectAttempts
               advancePollStateTx chatId' newOffset now
-              return $! (catMaybes rows, claimed)
+              let written = catMaybes rows
+              -- the op energy names of these senders, read in the same
+              -- transaction, so an announced message carries the name a
+              -- read of the feed would give it. Without this a sender,
+              -- who has connected their telegram, is shown under their
+              -- telegram name live and under their op energy name after
+              -- a reload -- the same message, read two ways
+              senderNames <- opEnergyNamesTx
+                $! mapMaybe (telegramGroupMessageSenderId . fst) written
+              return $! (written, senderNames, claimed)
         -- after the transaction, never inside it: a connection told
         -- about a message, which the transaction then failed to write,
         -- would be told about something nobody can read
-        lift $ mapM_ announce stored
+        lift $ mapM_ (announce names) stored
         return redeemed
       lift $ mapM_ (tell token (manager, apiURL)) connected
       return $! length updates
@@ -351,12 +369,14 @@ pollOnce token chatId' =
       return ()
     -- only what was actually written is announced: a redelivery, which the
     -- unique constraint turned into nothing, must not be announced twice
-    announce (row, wasEdit) = publishLiveEvent $! LiveEvent
-      { liveEventMessage =
-          ( if wasEdit then LiveMessageTelegramEdited else LiveMessageTelegramMessage
-          ) $! telegramMessageInfoOf Nothing row
-      , liveEventBalances = []
-      }
+    announce names (row, wasEdit) = publishLiveEvent $! broadcast
+      ( ( if wasEdit then LiveMessageTelegramEdited else LiveMessageTelegramMessage
+        ) $! telegramMessageInfoOf
+               ( telegramGroupMessageSenderId row
+                 >>= flip Map.lookup names
+               )
+               row
+      )
     store message
       | mirroredIsEdit message =
           let row = mirroredRow message
@@ -512,12 +532,10 @@ reconcileDeletions state token chatId' = do
         -- moderator had already removed, is not news and announcing it
         -- again would say it twice
         case edone of
-          Right changed | changed > 0 -> publishLiveEvent $! LiveEvent
-            { liveEventMessage =
-                LiveMessageTelegramDeleted
-                  (TelegramMessageID (tshow messageId'))
-            , liveEventBalances = []
-            }
+          Right changed | changed > 0 -> publishLiveEvent $! broadcast
+            ( LiveMessageTelegramDeleted
+                (TelegramMessageID (tshow messageId'))
+            )
           _ -> return ()
         return edone
       case mdone of
