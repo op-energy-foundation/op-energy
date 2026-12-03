@@ -70,8 +70,10 @@ type ClearAllAPI
   = NotificationAuth
     :> Description "Removes every notification of the authenticated \
                    \account, and returns the unread count left, which is \
-                   \0. They are deleted rather than hidden: what each one \
-                   \reported can still be read from what it reported on."
+                   \0 unless a notification arrived for the account while \
+                   \it ran. They are deleted rather than hidden: what \
+                   \each one reported can still be read from what it \
+                   \reported on."
     :> Delete '[JSON] UnreadCountResult
 
 -- | the unread count on its own, which is what a client polls
@@ -97,7 +99,9 @@ type MarkReadAPI
 type MarkAllReadAPI
   = NotificationAuth
     :> Description "Marks every notification of the authenticated account \
-                   \read, and returns the unread count left, which is 0."
+                   \read, and returns the unread count left, which is 0 \
+                   \unless a notification arrived for the account while \
+                   \it ran."
     :> Put '[JSON] UnreadCountResult
 
 -- | everything served under /api/v2/account/notifications
