@@ -68,9 +68,10 @@ getConnection config = do
     printMigration migrateTelegramMessage
     runMigration migrateTelegramMessage
 
-    -- creates the table, which ties a telegram account to an op energy
+    -- creates the tables, which tie a telegram account to an op energy
     -- one, for both new and existing DBs
     printMigration migrateTelegramLink
+    dedupeTelegramLinkCodes
     runMigration migrateTelegramLink
 
   -- the indexes of the contract table, built after the migration and
@@ -130,6 +131,39 @@ createContractIndexes = do
     \ contract_status_target_block_id_idx\
     \ ON contract (status, target_block, id)"
     []
+
+-- | leaves one code per account in telegram_link_code, so that the unique
+-- on the account, which 'migrateTelegramLink' adds, can be created.
+--
+-- The table is older than that unique, and the code, which filled it,
+-- deleted the account's row and inserted a new one -- two requests, which
+-- arrived together, both deleted nothing and both inserted, the race
+-- 'OpEnergy.Offer.Server.V1.TelegramLink.putLinkCodeTx' describes. So a
+-- deployment, which has run before, can hold two codes for one account,
+-- and postgres refuses to create the constraint while it does: the
+-- migration fails and the service does not start, which a deployment finds
+-- out only when the new binary is already the one running.
+--
+-- The newest code of each account is the one kept, as it is the one its
+-- owner was last handed; what goes is a code, which asking for a
+-- replacement was meant to have revoked. Runs in the migration's own
+-- transaction, so a migration, which fails for another reason, does not
+-- leave the codes deleted either.
+--
+-- A no-op on a DB, where the table is created by the migration itself, and
+-- on every start after the constraint is in place
+dedupeTelegramLinkCodes
+  :: MonadIO m
+  => ReaderT SqlBackend m ()
+dedupeTelegramLinkCodes = rawExecute
+  "DO $$ BEGIN\
+  \  IF to_regclass('telegram_link_code') IS NOT NULL THEN\
+  \    DELETE FROM telegram_link_code WHERE id NOT IN\
+  \      ( SELECT MAX(id) FROM telegram_link_code\
+  \        GROUP BY person_u_u_i_d );\
+  \  END IF;\
+  \END $$"
+  []
 
 offerDBMigrations :: [( Config -> ReaderT
                                   SqlBackend
