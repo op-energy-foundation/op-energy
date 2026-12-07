@@ -98,7 +98,7 @@ post token PostOfferRequest{..} =
     -- free sats are spent first, and the answer says which pocket paid, so
     -- the offer can be refunded into the same one and the contracts it
     -- creates can pay their winner in the kind their stake was made of
-    BalanceAdjustResult (Sats makerBalance) makerFundsKindV <-
+    BalanceAdjustResult makerBalance makerFundsKindV <-
       ExceptT $ AccountClient.deductBalance personUUIDV (Sats totalStake)
         Stake Nothing -- the offer has no id until it is inserted below
 

@@ -139,7 +139,7 @@ accept idText token =
   acceptedEntity <- withLiveEventOrderE $ do
     -- free sats are spent first, and the answer says which pocket paid, so
     -- a refund below returns the stake to the one it came out of
-    BalanceAdjustResult (Sats takerBalance) takerFundsKindV <- ExceptT
+    BalanceAdjustResult takerBalance takerFundsKindV <- ExceptT
       $ AccountClient.deductBalance takerUUIDV
         (Sats (offerTakerStakeSats offerVal)) Stake (Just (offerReference key))
 
