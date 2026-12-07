@@ -16,6 +16,8 @@ import           Control.Monad.Trans (lift)
 import           Data.Maybe (isJust)
 import qualified Data.Text.Encoding as Text
 import qualified Data.ByteString.Lazy as LBS
+import           Data.Time.Clock (getCurrentTime)
+import           Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 
 import           Database.Persist.Postgresql
 import qualified Data.Aeson as Aeson
@@ -24,6 +26,9 @@ import qualified Prometheus as P
 
 import qualified Data.OpEnergy.Account.API.V1.Hash as API
 import qualified Data.OpEnergy.Account.API.V1.Account as API
+import           Data.OpEnergy.Account.API.V1.UUID
+                 ( generateRandomUUID
+                 )
 import           Data.OpEnergy.Account.API.V2.LoginResult
                  ( LoginResult(..)
                  )
@@ -34,6 +39,9 @@ import           OpEnergy.Account.Server.V1.Class
 import           OpEnergy.Account.Server.V1.Metrics(MetricsState(..))
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByHashedSecret)
+import           OpEnergy.Account.Server.V1.Notification
+                 ( insertSecretLinkSignInTx
+                 )
 import           OpEnergy.Account.Server.V1.Person
 
 import           OpEnergy.Error
@@ -89,6 +97,9 @@ login secret =
   -- row then holds, so it would match again if the ban were ever lifted
   -- by hand. Either this wins and the ban's own increment leaves the
   -- token dead, or the ban wins and nothing is issued
+  notificationUUID <- liftIO generateRandomUUID
+  nowUTC <- liftIO getCurrentTime
+  let now = utcTimeToPOSIXSeconds nowUTC
   mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
     $ flip runSqlPersistMPool pool $ do
       raised <- updateWhereCount
@@ -97,6 +108,7 @@ login secret =
         ]
         [ PersonLoginsCount +=. 1 ]
       if raised /= 1 then return Nothing else do
+        insertSecretLinkSignInTx personKey notificationUUID now
         mrow <- get personKey
         return $! fmap personLoginsCount mrow
   loginsCount <- exceptTMaybeT accountBanned $! return mcounted

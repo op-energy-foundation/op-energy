@@ -56,6 +56,7 @@ import           OpEnergy.Account.Server.V1.LedgerEntry
                  )
 import           OpEnergy.Account.Server.V1.Notification
                  ( Notification(..)
+                 , insertSecretLinkSignInTx
                  )
 import           Data.OpEnergy.Account.API.V2.NotificationKind
                  ( NotificationKind(..)
@@ -211,6 +212,9 @@ login secret = do
         -- would match again if the ban were ever lifted by hand. Either
         -- this wins and the ban's own increment leaves the token dead, or
         -- the ban wins and nothing is issued
+        notificationUUID <- liftIO generateRandomUUID
+        nowUTC <- liftIO getCurrentTime
+        let now = utcTimeToPOSIXSeconds nowUTC
         mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
           $ flip runSqlPersistMPool pool $ do
             raised <- updateWhereCount
@@ -219,6 +223,11 @@ login secret = do
               ]
               [ PersonLoginsCount +=. 1 ]
             if raised /= 1 then return Nothing else do
+              -- this route accepts a secret as readily as the V2 one, so
+              -- it announces a login as readily: a notification, which
+              -- only one of them writes, leaves the other a way to sign
+              -- in unannounced
+              insertSecretLinkSignInTx personKey notificationUUID now
               mrow <- get personKey
               return $! fmap personLoginsCount mrow
         loginsCount <- case mcounted of

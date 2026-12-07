@@ -198,6 +198,34 @@ in
         limit_conn_zone $limited_ip_key zone=websocket:10m;
         limit_conn_status 429;
 
+        # a secret link carries an account's permanent credential in its
+        # query string, and the combined format nginx logs by default
+        # records $request, which contains one. $uri is the path alone, so a
+        # credential, which arrives in a query, is never written down.
+        # Declared at the http level because log_format may not appear
+        # inside a server block, and applied here so that no vhost built
+        # from this config can log one by omission
+        # the referer needs the same treatment as the request line. A
+        # secret link's own URL is what the browser sends as the referer of
+        # every request the page it opened goes on to make, and those are
+        # same-origin: Referrer-Policy strict-origin-when-cross-origin
+        # sends the full URL for a same-origin request, query and all. The
+        # requests for the page's own bundle are made by the parser before
+        # any script has run, so stripping the parameter from the address
+        # bar does not come soon enough to stop it. Everything from the
+        # first "?" onwards is dropped, which is categorical rather than a
+        # list of parameter names to keep up to date
+        map $http_referer $logged_referer {
+                default        $http_referer;
+                "~^([^?]*)[?]" $1;
+        }
+
+        log_format oe_no_query '$remote_addr - $remote_user [$time_local] '
+                               '"$request_method $uri $server_protocol" '
+                               '$status $body_bytes_sent '
+                               '"$logged_referer" "$http_user_agent"';
+        access_log /var/log/nginx/access.log oe_no_query;
+
         map $http_accept_language $header_lang {
                 default en-US;
                 ~*^en-US en-US;
