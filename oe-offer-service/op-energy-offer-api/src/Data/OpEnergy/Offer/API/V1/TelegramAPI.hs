@@ -70,6 +70,8 @@ type TelegramAPI
                    \will no longer delete it, which it will not once it is \
                    \about two days old: the message is still in the group, \
                    \and the feed goes on showing it for that reason. \
+                   \Refused with 400 where this feed is not showing that \
+                   \message, which is the only thing it can remove. \
                    \Refused with 403 unless the caller is a moderator."
     :> Post '[JSON] NoContent
 

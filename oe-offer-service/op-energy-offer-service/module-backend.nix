@@ -18,9 +18,22 @@ let
     ;
   '';
   # the config key, which a credential is written to: the name without its
-  # _SECRET suffix, which is what credentials_locations below promises
+  # _SECRET suffix, which is what credentials_locations below promises.
+  #
+  # The value is handed to jq with --rawfile rather than written into the
+  # filter: a filter is an argument, and the arguments of a running process
+  # are readable by any local user through /proc, so a secret substituted
+  # into one -- the token of the telegram bot among them -- is a secret
+  # every account on the host can read. --rawfile has jq open the file
+  # itself, which systemd has already restricted to this unit. The trailing
+  # newline a credential file ends with is dropped, as the value is the key
   credential_assignment = name:
-    ".${lib.removeSuffix "_SECRET" name} = \\\"$(cat $CREDENTIALS_DIRECTORY/${name})\\\"";
+    let key = lib.removeSuffix "_SECRET" name;
+    in ".${key} = ($" + key + " | rtrimstr(\"\\n\"))";
+  credential_rawfile = name:
+    "--rawfile ${lib.removeSuffix "_SECRET" name} \"$CREDENTIALS_DIRECTORY/${name}\"";
+  credentials_rawfiles = lib.concatStringsSep " "
+    (map credential_rawfile (builtins.attrNames cfg.credentials_locations));
   # one assignment per credential of the set, rather than a list written out
   # here, so a deployment, which needs another credential -- the token of the
   # telegram bot, which mirrors the trade chat, say -- adds it to
@@ -28,7 +41,7 @@ let
   credentials_filter = lib.concatStringsSep " | "
     (map credential_assignment (builtins.attrNames cfg.credentials_locations));
   inject_credentials = src_file: file: pkgs.writeScriptBin "inject_credentials" ''
-    cat ${src_file} | jq "${credentials_filter}" > ${file}
+    jq ${credentials_rawfiles} '${credentials_filter}' < ${src_file} > ${file}
     '';
 
   cfg = config.services.op-energy-offer-service;
@@ -130,7 +143,7 @@ in
           Group = "postgres";
         };
         path = with pkgs; [
-          gnused postgresql
+          gawk postgresql
         ];
         preStart = let
           iteration = pkgs.writeScriptBin "iteration" ''
@@ -141,9 +154,46 @@ in
               echo '\c ${cfg.db_name};'
             ) | psql
           fi
-          cat "${initial_script cfg}" \
-            | sed "s|DB_PASSWORD_SECRET|$(cat $CREDENTIALS_DIRECTORY/DB_PASSWORD_SECRET)|g" \
+          # the password is read with the shell's own read, which is a
+          # builtin -- so it is not an argument of any process, for the
+          # reason credential_assignment above gives: the arguments of a
+          # running process are readable by any local user through /proc.
+          # It is handed to awk in the environment, which only this user
+          # and root can read
+          IFS= read -r DB_PASSWORD_VALUE \
+            < "$CREDENTIALS_DIRECTORY/DB_PASSWORD_SECRET"
+          export DB_PASSWORD_VALUE
+          # substituted by position and not by a pattern. A password is
+          # whatever the deployment chose, and sed read it as part of its
+          # own program: "p@ss|word" closed the s|| expression and an
+          # ampersand or a backslash in it stood for something else again,
+          # so the filter either failed or set a different password than
+          # the one in the credential. index and substr give it no meaning
+          # at all.
+          #
+          # The single quotes are doubled because the value lands inside a
+          # quoted SQL string, where one quote would end it. The quote
+          # itself is built with sprintf, as a literal pair of them cannot
+          # be written in this nix string
+          awk '
+            BEGIN {
+              pw = ENVIRON["DB_PASSWORD_VALUE"]
+              q = sprintf("%c", 39)
+              gsub(q, q q, pw)
+              name = "DB_PASSWORD_SECRET"
+            }
+            {
+              line = $0
+              out = ""
+              while ((i = index(line, name)) > 0) {
+                out = out substr(line, 1, i - 1) pw
+                line = substr(line, i + length(name))
+              }
+              print out line
+            }
+          ' "${initial_script cfg}" \
             | psql 2>/dev/null
+          unset DB_PASSWORD_VALUE
           for tbl in `psql -qAt -c "select tablename from pg_tables where schemaname = 'public';" ${cfg.db_name}` ; do
             psql -c "alter table \"$tbl\" owner to ${cfg.db_user}" ${cfg.db_name}
           done

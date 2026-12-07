@@ -12,8 +12,8 @@ import qualified Control.Concurrent.STM.TVar as TVar
 import           Control.Concurrent.STM.TVar (TVar)
 import qualified Control.Concurrent.STM.TChan as TChan
 import           Control.Concurrent.STM.TChan (TChan)
-import qualified Control.Concurrent.MVar as MVar
-import           Control.Concurrent.MVar (MVar)
+import qualified Control.Concurrent.STM.TMVar as TMVar
+import           Control.Concurrent.STM.TMVar (TMVar)
 import           Control.Monad.Trans.Reader (runReaderT, ReaderT, ask, asks, local)
 import           Control.Monad.IO.Class (MonadIO, liftIO)
 import           Control.Monad.Trans(lift)
@@ -30,6 +30,8 @@ import qualified Control.Exception.Safe as E
 
 import           Data.OpEnergy.API.V1.Block(BlockHeight)
 import           Data.OpEnergy.API.V1.Positive(fromPositive)
+
+import           OpEnergy.Error(CallstackError, dbQueryError)
 import           OpEnergy.Offer.Server.V1.Config
 import           OpEnergy.Offer.Server.V1.Metrics
 import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent)
@@ -50,7 +52,7 @@ data State = State
   , logFunc :: LogFunc
   , logLevel :: TVar LogLevel
   , metrics :: MetricsState
-  , currentTip :: TVar (Maybe BlockHeight)
+  , currentUnconfirmedTip :: TVar (Maybe BlockHeight)
     -- ^ chain tip height (blockspan service's newest confirmed block plus the
     -- amount of blocks it waits for confirmation), followed from its
     -- websocket by "OpEnergy.Offer.Server.V1.BlockspanClient". 'Nothing'
@@ -71,10 +73,17 @@ data State = State
     -- before the first one. Changed only together with a write to
     -- 'liveEvents', in one transaction, see
     -- "OpEnergy.Offer.Server.V1.WebSocketService"
-  , liveEventOrder :: MVar ()
+  , liveEventOrder :: TMVar ()
     -- ^ held by every change of offers, contracts or balances while it is
     -- made and its live events are published, see
     -- 'OpEnergy.Offer.Server.V1.WebSocketService.withLiveEventOrder'
+  , telegramChatOrder :: TMVar ()
+    -- ^ held by every change of the mirrored chat while it is made and its
+    -- live event is published, see
+    -- 'OpEnergy.Offer.Server.V1.WebSocketService.withTelegramChatOrder'.
+    -- Its own lock and not 'liveEventOrder': the chat has to be ordered
+    -- against the chat, and taking the lock, which offers and balances
+    -- take, would have a slow poll of the group hold up accepting an offer
   , telegramManager :: Manager
     -- ^ the connection manager every telegram call shares. Built here even
     -- where no telegram group is configured, as it costs nothing unused
@@ -89,11 +98,12 @@ type AppM = ReaderT State Handler
 defaultState :: (MonadLoggerIO m ) => Config-> MetricsState-> LogFunc-> Pool SqlBackend-> m State
 defaultState config metrics logFunc offerDBPool = do
   logLevelV <- liftIO $ TVar.newTVarIO (configLogLevelMin config)
-  currentTipV <- liftIO $ TVar.newTVarIO Nothing
+  currentUnconfirmedTipV <- liftIO $ TVar.newTVarIO Nothing
   currentTipMediantimeV <- liftIO $ TVar.newTVarIO Nothing
   liveEventsV <- liftIO $ TChan.newBroadcastTChanIO
   liveEventSeqV <- liftIO $ TVar.newTVarIO 0
-  liveEventOrderV <- liftIO $ MVar.newMVar ()
+  liveEventOrderV <- liftIO $ TMVar.newTMVarIO ()
+  telegramChatOrderV <- liftIO $ TMVar.newTMVarIO ()
   telegramManagerV <- liftIO $ newTelegramManager
     (fromPositive (configTelegramPollTimeoutSecs config))
   return $ State
@@ -102,11 +112,12 @@ defaultState config metrics logFunc offerDBPool = do
     , logFunc = logFunc
     , logLevel = logLevelV
     , metrics = metrics
-    , currentTip = currentTipV
+    , currentUnconfirmedTip = currentUnconfirmedTipV
     , currentTipMediantime = currentTipMediantimeV
     , liveEvents = liveEventsV
     , liveEventSeq = liveEventSeqV
     , liveEventOrder = liveEventOrderV
+    , telegramChatOrder = telegramChatOrderV
     , telegramManager = telegramManagerV
     , callStack = ""
     }
@@ -161,12 +172,15 @@ withDBTransactionIO
   :: State
   -> Text
   -> (ReaderT SqlBackend (Control.Monad.Logger.NoLoggingT (ResourceT IO))) r
-  -> IO (Maybe r)
+  -> IO (Either CallstackError r)
 withDBTransactionIO state header next = profileM newHeader metricsV $ do
+  -- E is Control.Exception.Safe, so an asynchronous exception -- the
+  -- cancellation a scheduler is shut down with -- passes through rather
+  -- than being reported here as a failed query
   E.handle (\(err::SomeException) -> do
                runLoggingIO state $ $(logError) (newHeader <> ": " <> Text.pack (show err))
-               return Nothing
-           ) $ flip runSqlPersistMPool pool (Just <$> next)
+               return $! Left dbQueryError
+           ) $ flip runSqlPersistMPool pool (Right <$> next)
   where
     newHeader = header <> ".DBT"
     metricsV = dynamicHistograms (metrics state)
@@ -178,7 +192,7 @@ withDBTransaction
      )
   => Text
   -> (ReaderT SqlBackend (Control.Monad.Logger.NoLoggingT (ResourceT IO))) r
-  -> AppT m (Maybe r)
+  -> AppT m (Either CallstackError r)
 withDBTransaction name next = profile name $ do
   header <- asks callStack
   state <- ask

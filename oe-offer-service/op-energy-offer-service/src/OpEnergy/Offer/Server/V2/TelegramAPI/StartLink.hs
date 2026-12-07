@@ -12,9 +12,14 @@ module OpEnergy.Offer.Server.V2.TelegramAPI.StartLink
   , startLink
   ) where
 
+import           Control.Monad (when)
 import           Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
+import           Control.Monad.Trans.Reader (ask)
+import           Control.Monad.Trans (lift)
+import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Logger (logError)
+import           Data.Maybe (isNothing)
 import           Data.Text (Text)
 import qualified Data.Text as Text
 import           Data.Time.Clock (addUTCTime)
@@ -27,15 +32,16 @@ import           Data.OpEnergy.Offer.API.V1.TelegramLinkStart
                  )
 
 import           OpEnergy.Offer.Server.V1.Class
-                 ( AppM, runLogging, profile, withDBTransaction)
+                 ( AppM, State(..), runLogging, profile, withDBTransaction)
+import           OpEnergy.Offer.Server.V1.Config (Config(..))
 import           OpEnergy.Offer.Server.V1.TelegramLink (putLinkCodeTx)
 import           OpEnergy.Offer.Server.V2.TelegramAPI.CheckModerator
                  ( whoIsCalling
                  )
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
 import           OpEnergy.Error
-                 ( CallstackError, dbQueryError, eitherThrowJSON
-                 , exceptTMaybeT, runExceptPrefixT
+                 ( CallstackError, eitherThrowJSON
+                 , runExceptPrefixT, telegramNotConfigured
                  )
 
 -- | how long a code is good for.
@@ -101,11 +107,23 @@ startLink
 startLink token =
     let name = "V2.TelegramAPI.StartLink.startLink"
     in profile name $ runExceptPrefixT name $ do
+  State{ config = Config
+           { configTelegramBotToken = mBotToken
+           , configTelegramChatId = mChatId
+           }
+       } <- lift ask
+  -- both, as "OpEnergy.Offer.Server" starts the loop, which spends a code,
+  -- on both: without them nothing reads the bot's messages, so pressing
+  -- Start sends the code nowhere and a code handed out here could never be
+  -- spent. Refused the way the moderation handlers refuse, rather than
+  -- answered with a code, which does not work
+  when (isNothing mBotToken || isNothing mChatId)
+    $ throwE telegramNotConfigured
   (personUUID', displayName) <- whoIsCalling token
   code <- liftIO newLinkCode
   now <- getCurrentTimeDB
   let expiresAt' = addUTCTime (fromIntegral linkCodeValidSeconds) now
-  exceptTMaybeT dbQueryError $ withDBTransaction "V2.TelegramAPI.StartLink"
+  ExceptT $ withDBTransaction "V2.TelegramAPI.StartLink"
     $ putLinkCodeTx code personUUID' displayName expiresAt'
   return $! TelegramLinkStart
     { linkCode = code

@@ -21,7 +21,8 @@ module OpEnergy.Account.Server.V1.AccountService
   , mgetPersonByDisplayName
   ) where
 
-import           Servant (err400)
+import           Data.Maybe (isJust)
+import           Servant (err400, err403)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO, MonadIO)
 import           Control.Monad.Logger(logError)
@@ -196,11 +197,49 @@ login secret = do
         let err = "ERROR: login: failed to find user account with given secret"
         runLogging $ $(logError) err
         throwJSON err400 err
+      -- refused here rather than by the lookup, so that V2's login can
+      -- answer its own error for the same account. The token this would
+      -- hand back is refused by 'mgetPersonByAccountToken' whatever
+      -- happens here, so this is not what enforces the ban -- but a
+      -- login, which succeeds and returns a token nothing accepts, reads
+      -- as the ban having been lifted
+      Just (Entity _ person) | isJust (personBannedAt person) -> do
+        let err = "ERROR: login: this account is banned"
+        runLogging $ $(logError) err
+        throwJSON err403 err
       Just (Entity personKey person) -> do
-        -- increase loginsCount returning new value
-        loginsCount <- liftIO $! P.observeDuration accountUpdateLoginsCount $ flip runSqlPersistMPool pool $ do
-          update personKey [ PersonLoginsCount =. (personLoginsCount person + 1) ]
-          return (personLoginsCount person + 1)
+        -- raised by the statement, which reads it back, and not by
+        -- writing a number this call worked out beforehand: a ban raises
+        -- the same counter to revoke the tokens an account holds
+        -- ('V2.AdminAPI.BanUser'), and a write of "the value I read plus
+        -- one" lands on top of it, putting the counter back to where the
+        -- ban had moved it from -- so a token issued here would match
+        -- again if the ban were ever lifted
+        -- the counter is raised only while the account is still unbanned,
+        -- and the row is read back in the same transaction. A ban raises
+        -- the same counter to revoke the tokens an account holds, and it
+        -- reads bannedAt a moment before this: without the condition, a
+        -- ban committing in between would be followed by this increment
+        -- and the token would carry the count the row then holds -- so it
+        -- would match again if the ban were ever lifted by hand. Either
+        -- this wins and the ban's own increment leaves the token dead, or
+        -- the ban wins and nothing is issued
+        mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
+          $ flip runSqlPersistMPool pool $ do
+            raised <- updateWhereCount
+              [ PersonId ==. personKey
+              , PersonBannedAt ==. Nothing
+              ]
+              [ PersonLoginsCount +=. 1 ]
+            if raised /= 1 then return Nothing else do
+              mrow <- get personKey
+              return $! fmap personLoginsCount mrow
+        loginsCount <- case mcounted of
+          Just counted -> return counted
+          Nothing -> do
+            let err = "ERROR: login: this account is banned"
+            runLogging $ $(logError) err
+            throwJSON err403 err
         token <- liftIO $ P.observeDuration accountTokenEncrypt $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)
         return $! API.verifyAccountToken $! Text.decodeUtf8 token
 
@@ -219,6 +258,11 @@ mgetPersonByHashedSecret hashedSecret = do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
     liftIO $! P.observeDuration accountDBLookup $ flip runSqlPersistMPool pool $ do
+      -- the ban is not filtered here, although both callers refuse a
+      -- banned account: 'V2.AccountService.Login' answers its own 403 for
+      -- one, which needs the row to see that it is banned, and filtering
+      -- it away here would leave that answer unreachable and the login
+      -- indistinguishable from a wrong secret
       mperson <- selectFirst [ PersonHashedSecret ==. hashedSecret ] []
       case mperson of
         Nothing -> return Nothing

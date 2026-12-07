@@ -18,9 +18,22 @@ let
     ;
   '';
   # the config key, which a credential is written to: the name without its
-  # _SECRET suffix, which is what credentials_locations below promises
+  # _SECRET suffix, which is what credentials_locations below promises.
+  #
+  # The value is handed to jq with --rawfile rather than written into the
+  # filter: a filter is an argument, and the arguments of a running process
+  # are readable by any local user through /proc, so a secret substituted
+  # into one -- the key, which spends the wallet, among them -- is a secret
+  # every account on the host can read. --rawfile has jq open the file
+  # itself, which systemd has already restricted to this unit. The trailing
+  # newline a credential file ends with is dropped, as the value is the key
   credential_assignment = name:
-    ".${lib.removeSuffix "_SECRET" name} = \\\"$(cat $CREDENTIALS_DIRECTORY/${name})\\\"";
+    let key = lib.removeSuffix "_SECRET" name;
+    in ".${key} = ($" + key + " | rtrimstr(\"\\n\"))";
+  credential_rawfile = name:
+    "--rawfile ${lib.removeSuffix "_SECRET" name} \"$CREDENTIALS_DIRECTORY/${name}\"";
+  credentials_rawfiles = lib.concatStringsSep " "
+    (map credential_rawfile (builtins.attrNames cfg.credentials_locations));
   # one assignment per credential of the set, rather than a list written
   # out here, so a deployment, which needs another credential -- the LNBits
   # keys of the lnbits wallet backend, say -- adds it to
@@ -28,7 +41,7 @@ let
   credentials_filter = lib.concatStringsSep " | "
     (map credential_assignment (builtins.attrNames cfg.credentials_locations));
   inject_credentials = src_file: file: pkgs.writeScriptBin "inject_credentials" ''
-    cat ${src_file} | jq "${credentials_filter}" > ${file}
+    jq ${credentials_rawfiles} '${credentials_filter}' < ${src_file} > ${file}
     '';
 
   cfg = config.services.op-energy-account-service;
@@ -65,12 +78,21 @@ in
         without its _SECRET suffix, so a deployment, which needs another
         credential, adds it here. A value, which is not a secret, belongs in
         extraConfig instead, which lands in the world readable store.
+
+        The LNBits keys are credentials and belong here rather than in
+        extraConfig: LNBITS_ADMIN_KEY spends the wallet, and a wallet, whose
+        spending key every local user can read out of the store, is not the
+        service's to spend any more. They are left out of the default, as a
+        deployment, which runs the mock wallet, has no such files to load.
         '';
       example = {
         DB_PASSWORD_SECRET =  "/etc/nixos/private/OP_ENERGY_ACCOUNT_DB_PASSWORD_SECRET";
         ACCOUNT_TOKEN_ENCRYPTION_PRIVATE_KEY_SECRET = "/etc/nixos/private/OP_ENERGY_ACCOUNT_TOKEN_ENCRYPTION_PRIVATE_KEY_SECRET";
         INTERNAL_SERVICE_SHARED_SECRET_SECRET = "/etc/nixos/private/INTERNAL_SERVICE_SHARED_SECRET";
         SECRET_SALT_SECRET =  "/etc/nixos/private/SECRET_SALT_SECRET";
+        # only where WALLET_BACKEND is lnbits
+        LNBITS_INVOICE_KEY_SECRET = "/etc/nixos/private/OP_ENERGY_ACCOUNT_LNBITS_INVOICE_KEY";
+        LNBITS_ADMIN_KEY_SECRET = "/etc/nixos/private/OP_ENERGY_ACCOUNT_LNBITS_ADMIN_KEY";
       };
     };
     extraConfig = lib.mkOption {
@@ -85,6 +107,11 @@ in
         PROMETHEUS_PORT = 7899;
         LOG_LEVEL_MIN = "Info";
         SCHEDULER_POLL_RATE_SECS = 10;
+        # the service refuses a config, which does not name a wallet, so one
+        # is named here. "mock" settles its own invoices and moves no real
+        # sats; a deployment, which wants real ones, sets "lnbits" together
+        # with the LNBITS_* credentials and STARTING_BALANCE_SATS = 0
+        WALLET_BACKEND = "mock";
       };
       example = {
         DB_PORT = 5432;
@@ -93,6 +120,11 @@ in
         PROMETHEUS_PORT = 7899;
         LOG_LEVEL_MIN = "Info";
         SCHEDULER_POLL_RATE_SECS = 10;
+        # the service refuses a config, which does not name a wallet, so one
+        # is named here. "mock" settles its own invoices and moves no real
+        # sats; a deployment, which wants real ones, sets "lnbits" together
+        # with the LNBITS_* credentials and STARTING_BALANCE_SATS = 0
+        WALLET_BACKEND = "mock";
       };
     };
   };

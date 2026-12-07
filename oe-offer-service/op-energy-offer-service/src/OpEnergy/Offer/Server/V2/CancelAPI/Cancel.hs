@@ -9,15 +9,15 @@
  -   Existing contracts remain @Live@.
  -}
 {-# LANGUAGE TemplateHaskell            #-}
+{-# LANGUAGE BangPatterns               #-}
 module OpEnergy.Offer.Server.V2.CancelAPI.Cancel
   ( cancel
   , cancelHandler
   ) where
 
-import           Control.Monad.Trans.Reader(ask)
 import           Control.Monad.Trans(lift)
-import           Control.Monad.Trans.Except(ExceptT(..), throwE)
-import           Control.Monad.IO.Class(MonadIO, liftIO)
+import           Control.Monad.Trans.Except(ExceptT(..), runExceptT, throwE)
+import           Control.Monad.IO.Class(MonadIO)
 import           Prometheus(MonadMonitor)
 import           Control.Monad.Logger(logError)
 import           Data.Text(Text)
@@ -30,7 +30,7 @@ import           Database.Persist.Postgresql
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import qualified Data.OpEnergy.Account.API.V2.WhoAmIResult as AccountV2
-import           Data.OpEnergy.API.V1.Natural(fromNatural, verifyNatural)
+import           Data.OpEnergy.API.V1.Natural(fromNatural)
 import           Data.OpEnergy.Account.API.V2.NotificationKind
                  ( NotificationKind(..)
                  )
@@ -45,12 +45,13 @@ import           Data.Text.Show(tshow)
 
 import           OpEnergy.Offer.Server.V1.Time(getCurrentTimeDB)
 import           OpEnergy.Offer.Server.V1.Class
-                   ( AppM, AppT, State(..), profile, runLogging
+                   ( AppM, AppT, profile, runLogging
+                   , withDBTransaction
                    )
 import qualified OpEnergy.Offer.Server.V1.AccountClient as AccountClient
 import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
-import           Data.OpEnergy.Account.API.V2.LedgerReason(LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.Offer
+import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.LiveEvent
                    ( broadcastWithBalances
                    , changedBalance
@@ -83,7 +84,7 @@ cancel idText token =
     $ return (offerKeyFromIDText idText)
 
   (AccountV2.WhoAmIResult personUUIDV _displayName _balance _freeSats
-    _role) <-
+     _role) <-
     ExceptT $ AccountClient.verifyAccountToken token
 
   -- balances and offers change from here on: in withLiveEventOrder, so the
@@ -91,7 +92,7 @@ cancel idText token =
   (offerInfo, unfilled, refundAmount, ecredited) <- withLiveEventOrderE $ do
     now <- getCurrentTimeDB
     (updatedVal, unfilled, refundAmount) <-
-      closeForCancel key personUUIDV now cancelAttempts
+      closeForCancel key personUUIDV now
 
     -- refund unfilled stake, into the pocket which paid for it: a stake,
     -- which the gift paid for, is the gift's again
@@ -99,19 +100,27 @@ cancel idText token =
       $ AccountClient.creditBalance personUUIDV (Sats refundAmount)
         (Sats refundAmount) (offerFundsKind updatedVal) Refund
         (Just (offerReference key))
-    case ecredited of
-      Right _ -> return ()
-      Left err -> lift $ runLogging $ $(logError)
-        ( "cancel: offer " <> tshow (fromSqlKey key)
-        <> " closed but stake refund of " <> tshow refundAmount
-        <> " sats failed, needs manual reconciliation: " <> describeError err
-        )
 
+    -- the offer is closed whether or not its refund went through, so its new
+    -- state is published before the error of a failed refund: a connection
+    -- would otherwise go on showing an offer, which can not be cancelled
+    -- again, until it reloads the list
     let offerInfo = offerInfoFromEntity (Entity key updatedVal)
     lift $ publishLiveEvent $! broadcastWithBalances
       (LiveMessageOfferChanged offerInfo)
       (changedBalance personUUIDV ecredited)
-    return $! (offerInfo, unfilled, refundAmount, ecredited)
+    case ecredited of
+      Right _ -> return $! (offerInfo, unfilled, refundAmount, ecredited)
+      Left err -> do
+        lift $ runLogging $ $(logError)
+          ( "cancel: offer " <> tshow (fromSqlKey key)
+          <> " closed but stake refund of " <> tshow refundAmount
+          <> " sats failed, needs manual reconciliation: " <> describeError err
+          )
+        throwE $ invalidRequest
+          ( "offer cancelled but refund of " <> tshow refundAmount
+          <> " sats failed — contact support"
+          )
 
   -- told after the offer is closed and its event is published, and
   -- outside the order lock: that lock is one MVar for the whole service,
@@ -122,18 +131,10 @@ cancel idText token =
   lift $ notifyCancelled personUUIDV key unfilled (Sats refundAmount) ecredited
   return $! offerInfo
 
--- | how many times cancel reads the offer again, when a concurrent accept has
--- changed its matchedCount between the read and the update
-cancelAttempts :: Int
-cancelAttempts = 3
-
 -- | closes the given account's open offer: fully when nothing is matched
--- yet, otherwise down to its matched contracts. The update only succeeds if
--- neither the expiry sweep nor an accept has changed the offer since it was
--- read, so the refund is never paid twice and never covers a matched slot.
--- If the offer is still open, it is read again, up to the given amount of
--- attempts. Returns the closed offer, how many of its contracts were
--- never taken, and the refund due to its creator for them.
+-- yet, otherwise down to its matched contracts. Returns the closed offer,
+-- how many of its contracts were never taken, and the refund due to its
+-- creator for them.
 --
 -- The count goes back with it because the offer it returns no longer
 -- holds it: a partial cancel writes totalContracts down to what was
@@ -143,18 +144,35 @@ closeForCancel
   => OfferId
   -> AccountAPI.UUID AccountAPI.Person
   -> UTCTime
-  -> Int
   -> ExceptT CallstackError (AppT m) (Offer, Int, Word64)
-closeForCancel key personUUIDV now attemptsLeft = do
-  State{ offerDBPool = pool } <- lift ask
-  offerVal <- exceptTMaybeT offerNotFound
-    $! liftIO $ flip runSqlPersistMPool pool $ get key
+closeForCancel key personUUIDV now = do
+  eclosed <- ExceptT $ withDBTransaction "closeForCancel"
+    $ closeForCancelTx key personUUIDV now
+  ExceptT $! return eclosed
+
+-- | the read, the checks and the update of a cancel, in one transaction.
+-- The offer is read FOR UPDATE, so an accept or the expiry sweep that wants
+-- the same row waits for this transaction to commit instead of changing the
+-- row in between. The checks therefore still hold when the update runs, which
+-- lets the update address the offer by its primary key alone.
+--
+-- The refund itself is a call into the account service, so it stays outside
+-- this transaction, in 'cancel'.
+closeForCancelTx
+  :: (MonadIO m)
+  => OfferId
+  -> AccountAPI.UUID AccountAPI.Person
+  -> UTCTime
+  -> SqlPersistT m (Either CallstackError (Offer, Int, Word64))
+closeForCancelTx key personUUIDV now = runExceptT $ do
+  offerVal <- exceptTMaybeT offerNotFound $! getOfferForUpdate key
   when (offerPersonUUID offerVal /= personUUIDV) $ throwE notOfferOwner
   when (offerStatus offerVal /= Open) $ throwE offerNotOpen
-  let matched = fromNatural (offerMatchedCount offerVal)
-      unfilled = fromNatural (offerTotalContracts offerVal) - matched
+  let matched = offerMatchedCount offerVal
+      total   = offerTotalContracts offerVal
+      !unfilled = fromNatural (total - matched)
       refundAmount = offerMakerStakeSats offerVal * fromIntegral unfilled
-      (updates, updatedVal) = if matched == 0
+      (updates, updatedVal) = if fromNatural matched == (0 :: Int)
         then -- full cancel
           ( [ OfferStatus =. Cancelled
             , OfferRefundedAt =. Just now
@@ -162,35 +180,41 @@ closeForCancel key personUUIDV now attemptsLeft = do
           , offerVal { offerStatus = Cancelled, offerRefundedAt = Just now }
           )
         else -- partial cancel: reduce totalContracts to matchedCount, mark Filled
-          ( [ OfferTotalContracts =. verifyNatural matched
+          ( [ OfferTotalContracts =. matched
             , OfferStatus =. Filled
             , OfferRefundedAt =. Just now
             ]
           , offerVal
-            { offerTotalContracts = verifyNatural matched
+            { offerTotalContracts = matched
             , offerStatus = Filled
             , offerRefundedAt = Just now
             }
           )
-  updated <- liftIO $ flip runSqlPersistMPool pool $ updateWhereCount
-    [ OfferId ==. key
-    , OfferStatus ==. Open
-    , OfferMatchedCount ==. offerMatchedCount offerVal
-    ]
-    updates
-  if updated == 1
-    then return (updatedVal, unfilled, refundAmount)
-    else do
-      when (attemptsLeft <= 1) $ throwE offerNotOpen
-      closeForCancel key personUUIDV now (attemptsLeft - 1)
+  lift $ update key updates
+  return $! (updatedVal, unfilled, refundAmount)
 
+-- | reads an offer and keeps its row locked until the current transaction
+-- ends. 'get' takes no lock, so a concurrent accept could raise matchedCount
+-- between the read and the update and the refund would then cover a slot that
+-- is already matched.
+getOfferForUpdate
+  :: (MonadIO m)
+  => OfferId
+  -> SqlPersistT m (Maybe Offer)
+getOfferForUpdate key = do
+  offers <- rawSql "SELECT ?? FROM offer WHERE id = ? FOR UPDATE"
+    [ toPersistValue key ]
+  return $! case offers of
+    (Entity _ offerVal : _) -> Just offerVal
+    _ -> Nothing
 
 -- | tells an offer's creator that they cancelled it and what came back.
 --
--- Only when the refund landed. A refund, which failed, is already logged
--- for reconciliation above, and telling the account that sats were
--- returned when they were not is worse than not telling it at all -- the
--- offer leaves their list either way
+-- Only when the refund landed, which is the only way this is reached:
+-- 'cancel' logs a failed refund for reconciliation and answers an error
+-- rather than going on. The guard is here so that stays true of this
+-- function on its own -- telling an account that sats were returned when
+-- they were not is worse than not telling it at all
 notifyCancelled
   :: MonadIO m
   => AccountAPI.UUID AccountAPI.Person

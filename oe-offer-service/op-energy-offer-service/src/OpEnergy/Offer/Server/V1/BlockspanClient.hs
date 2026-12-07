@@ -51,11 +51,13 @@ reconnectDelayMicroseconds :: Int
 reconnectDelayMicroseconds = 5 * 1000000
 
 -- | Follows the chain tip announced by blockspan service's websocket and
--- stores its height in 'currentTip' and its mediantime in
--- 'currentTipMediantime'. Any failure of the connection is logged and the
--- connection is re-established after 'reconnectDelayMicroseconds', so this
--- function never returns and never throws a synchronous exception. Until the
--- first tip arrives, 'currentTip' stays 'Nothing'.
+-- stores it in 'currentUnconfirmedTip'. Any failure of the connection is
+-- logged and the connection is re-established after
+-- 'reconnectDelayMicroseconds', so this function never returns and never
+-- throws a synchronous exception. 'currentUnconfirmedTip' is 'Nothing'
+-- until the first tip arrives and again whenever the connection is closed,
+-- as a tip, which is not followed anymore, only gets older while the chain
+-- moves on.
 runBlockspanTipClient :: MonadIO m => AppT m ()
 runBlockspanTipClient = do
   state@State{ config = Config{ configBlockspanWebsocketURL = burl } } <- ask
@@ -67,6 +69,14 @@ runBlockspanTipClient = do
       (baseUrlPort burl)
       (baseUrlPath burl)
       (receiveTipInLoop state)
+    -- the tip of a closed connection is not followed anymore, so it is
+    -- forgotten rather than kept while the chain moves on without it: an
+    -- accept, an expiry or a settlement would otherwise go by a height,
+    -- which is only getting older. The next connection asks for the tip
+    -- again with its ActionInit
+    STM.atomically $ do
+      TVar.writeTVar (currentUnconfirmedTip state) Nothing
+      TVar.writeTVar (currentTipMediantime state) Nothing
     runAppT state $ runLogging $ $(logWarn)
       ( "runBlockspanTipClient: connection to " <> tshow burl
       <> " is closed (" <> either tshow (const "closed by blockspan service") eresult
@@ -103,21 +113,21 @@ handleMessage MessagePong = return ()
 -- values, and an unevaluated error must not end up in 'currentTip'.
 handleMessage
     (MessageNewestBlockHeader _confirmedBlock !tipHeight mTipBlock) = do
-  State{ currentTip = currentTipV
+  State{ currentUnconfirmedTip = currentUnconfirmedTipV
        , currentTipMediantime = currentTipMediantimeV
        } <- ask
   let !mreported = tipMediantime tipHeight mTipBlock
-  (previousTip, previousMediantime, mmediantime) <- liftIO $ STM.atomically $ do
-    previousTip <- TVar.swapTVar currentTipV (Just tipHeight)
+  (previousUnconfirmedTip, previousMediantime, mmediantime) <- liftIO $ STM.atomically $ do
+    previousUnconfirmedTip <- TVar.swapTVar currentUnconfirmedTipV (Just tipHeight)
     previousMediantime <- TVar.readTVar currentTipMediantimeV
     -- a message without the tip's header keeps the known mediantime of the
     -- same tip
     let mmediantime = case mreported of
-          Nothing | previousTip == Just tipHeight -> previousMediantime
+          Nothing | previousUnconfirmedTip == Just tipHeight -> previousMediantime
           _ -> mreported
     TVar.writeTVar currentTipMediantimeV $! mmediantime
-    return (previousTip, previousMediantime, mmediantime)
-  when ((previousTip, previousMediantime) /= (Just tipHeight, mmediantime)) $ do
+    return (previousUnconfirmedTip, previousMediantime, mmediantime)
+  when ((previousUnconfirmedTip, previousMediantime) /= (Just tipHeight, mmediantime)) $ do
     runLogging $ $(logInfo)
       ( "handleMessage: publishing block.new: height " <> tshow tipHeight
       <> ", mediantime " <> maybe "unknown" tshow mmediantime

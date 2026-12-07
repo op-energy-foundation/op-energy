@@ -44,7 +44,7 @@ import           GHC.Generics
 
 import           Data.Maybe (isJust)
 import           Database.Persist
-import           Database.Persist.Sql (SqlBackend)
+import           Database.Persist.Sql (SqlBackend, updateWhereCount)
 import           Database.Persist.TH
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
@@ -69,6 +69,7 @@ TelegramLinkCode
   expiresAt UTCTime
   usedAt UTCTime Maybe -- single use: a code, which somebody else got hold of before it was spent, would connect their telegram to this account
   UniqueTelegramLinkCode code
+  UniqueTelegramLinkCodePerson personUUID -- one unspent code per account, enforced here rather than by deleting first: two requests, which delete nothing and then insert, both leave a redeemable code, so asking for a replacement would not revoke the one before it
   deriving Eq Show Generic
 |]
 
@@ -96,6 +97,22 @@ opEnergyNamesTx telegramUserIds = do
 --
 -- One unspent code per account, so asking twice does not leave the first
 -- one lying around able to connect somebody else's telegram.
+--
+-- What makes that true is the unique on the account, not the order of the
+-- statements here. It used to delete the account's row and insert a new
+-- one: two requests arriving together both delete nothing -- neither can
+-- see the other's uncommitted row -- and then both insert, leaving two
+-- codes, either of which still connects a telegram to this account, so
+-- asking for a replacement did not revoke the code before it. With the
+-- constraint in place that outcome is not reachable: the row is replaced
+-- where it stands, and of two requests, which race to create the first
+-- one, the loser is refused rather than quietly adding a second code.
+--
+-- The shared row is also what orders this against a redemption, which
+-- claims it by its code ('redeemLinkCodeTx'): either the redemption
+-- commits first, and this then issues a fresh code for an account, which
+-- is now connected, or this commits first and the redemption finds no row
+-- carrying the code it was given.
 putLinkCodeTx
   :: MonadIO m
   => Text
@@ -104,14 +121,23 @@ putLinkCodeTx
   -> UTCTime
   -> ReaderT SqlBackend m ()
 putLinkCodeTx code' personUUID' displayName expiresAt' = do
-  deleteWhere [ TelegramLinkCodePersonUUID ==. personUUID' ]
-  _ <- insert $! TelegramLinkCode
-    { telegramLinkCodeCode = code'
-    , telegramLinkCodePersonUUID = personUUID'
-    , telegramLinkCodeOpEnergyDisplayName = displayName
-    , telegramLinkCodeExpiresAt = expiresAt'
-    , telegramLinkCodeUsedAt = Nothing
-    }
+  _ <- upsertBy
+    (UniqueTelegramLinkCodePerson personUUID')
+    ( TelegramLinkCode
+      { telegramLinkCodeCode = code'
+      , telegramLinkCodePersonUUID = personUUID'
+      , telegramLinkCodeOpEnergyDisplayName = displayName
+      , telegramLinkCodeExpiresAt = expiresAt'
+      , telegramLinkCodeUsedAt = Nothing
+      }
+    )
+    -- usedAt back to Nothing: the row is the new code, so a spending of
+    -- the one it replaces must not count as this one having been spent
+    [ TelegramLinkCodeCode =. code'
+    , TelegramLinkCodeOpEnergyDisplayName =. displayName
+    , TelegramLinkCodeExpiresAt =. expiresAt'
+    , TelegramLinkCodeUsedAt =. Nothing
+    ]
   return ()
 
 -- | spends a code and connects the two accounts, saying whether it worked.
@@ -139,17 +165,38 @@ redeemLinkCodeTx code' telegramUserId' now = do
           case mexisting of
             Just _ -> return False
             Nothing -> do
-              update codeKey [ TelegramLinkCodeUsedAt =. Just now ]
-              mlink <- insertUnique $! TelegramLink
-                { telegramLinkTelegramUserId = telegramUserId'
-                , telegramLinkPersonUUID = telegramLinkCodePersonUUID codeRow
-                , telegramLinkOpEnergyDisplayName =
-                    telegramLinkCodeOpEnergyDisplayName codeRow
-                , telegramLinkLinkedAt = now
-                }
-              -- Nothing here means this op energy account already has a
-              -- telegram connected, which the unique on personUUID refuses
-              return $! isJust mlink
+              -- the code is spent by the update, which claims it, rather
+              -- than by one, which follows a read of it: telegram
+              -- redelivers an update nothing acknowledged, so the same
+              -- Start can arrive twice, and two reads of a row, which is
+              -- still unused, would each connect a telegram account to it.
+              -- The claim answers how many rows it changed, and only the
+              -- one, which changed it, goes on
+              -- the code itself is in the predicate and not only the row
+              -- it was read from. The row is the account's and is
+              -- rewritten in place when a replacement is asked for
+              -- ('putLinkCodeTx'), so a redemption, which read the code
+              -- before that, would otherwise claim the row now holding
+              -- the new code and connect a telegram account on a code,
+              -- which had been replaced -- spending the replacement in
+              -- the process
+              claimed <- updateWhereCount
+                [ TelegramLinkCodeId ==. codeKey
+                , TelegramLinkCodeCode ==. code'
+                , TelegramLinkCodeUsedAt ==. Nothing
+                ]
+                [ TelegramLinkCodeUsedAt =. Just now ]
+              if claimed /= 1 then return False else do
+                mlink <- insertUnique $! TelegramLink
+                  { telegramLinkTelegramUserId = telegramUserId'
+                  , telegramLinkPersonUUID = telegramLinkCodePersonUUID codeRow
+                  , telegramLinkOpEnergyDisplayName =
+                      telegramLinkCodeOpEnergyDisplayName codeRow
+                  , telegramLinkLinkedAt = now
+                  }
+                -- Nothing here means this op energy account already has a
+                -- telegram connected, which the unique on personUUID refuses
+                return $! isJust mlink
 
 -- | disconnects an op energy account from whatever telegram account it had.
 --
@@ -159,5 +206,12 @@ unlinkPersonTx
   => AccountAPI.UUID AccountAPI.Person
   -> ReaderT SqlBackend m ()
 unlinkPersonTx personUUID' = do
-  deleteWhere [ TelegramLinkPersonUUID ==. personUUID' ]
+  -- the code before the link, which is the order, that makes this hold
+  -- against a redemption running beside it. A redemption claims the code
+  -- row and then inserts the link, so removing the code first means
+  -- either it has already claimed the row -- and its link is removed by
+  -- the delete below -- or it will find no code to claim. The other way
+  -- round, the link delete finds nothing, the redemption then inserts one,
+  -- and the account is still connected after a successful unlink
   deleteWhere [ TelegramLinkCodePersonUUID ==. personUUID' ]
+  deleteWhere [ TelegramLinkPersonUUID ==. personUUID' ]

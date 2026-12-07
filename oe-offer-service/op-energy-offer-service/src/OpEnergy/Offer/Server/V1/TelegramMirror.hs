@@ -75,12 +75,19 @@ import           OpEnergy.Offer.Server.V1.Telegram.Client
                  )
 import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
-import           OpEnergy.Offer.Server.V1.WebSocketService (publishLiveEvent)
+import           OpEnergy.Offer.Server.V1.WebSocketService
+                 ( publishLiveEvent
+                 , withTelegramChatOrder
+                 , withTelegramChatOrderE
+                 )
 import           Data.OpEnergy.Offer.API.V1.LiveMessage (LiveMessage(..))
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID(..)
                  )
-import           OpEnergy.Offer.Server.V1.TelegramLink (redeemLinkCodeTx)
+import           OpEnergy.Offer.Server.V1.TelegramLink
+                 ( opEnergyNamesTx
+                 , redeemLinkCodeTx
+                 )
 import           OpEnergy.Offer.Server.V1.TelegramMessage
                  ( TelegramGroupMessage(..)
                  , advancePollStateTx
@@ -92,15 +99,14 @@ import           OpEnergy.Offer.Server.V1.TelegramMessage
                  , telegramMessageInfoOf
                  , updateTelegramMessageBodyTx
                  )
+import qualified Data.Map.Strict as Map
 import           Data.OpEnergy.API.V1.Positive (fromPositive)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (ExceptT(..))
 
 import           OpEnergy.Error
                  ( CallstackError
-                 , dbQueryError
                  , describeError
-                 , exceptTMaybeT
                  , runExceptPrefixT
                  )
 
@@ -247,10 +253,15 @@ runTelegramMirror token chatId' = do
             <> " seconds"
             )
           threadDelay retryDelayMicroseconds
-        Left (err :: E.SomeException) -> do
+        -- the exception itself is not reported, for the reason
+        -- 'Telegram.Client.withTelegram' gives: an exception from a call
+        -- carries the request it was made from, and the request's URL
+        -- carries the bot token, so writing it here would put the token
+        -- in this log
+        Left (_err :: E.SomeException) -> do
           runAppT state $ runLogging $ $(logWarn)
-            ( "runTelegramMirror: unexpected failure: " <> tshow err
-            <> ", retrying in " <> tshow (retryDelayMicroseconds `div` 1000000)
+            ( "runTelegramMirror: unexpected failure, retrying in "
+            <> tshow (retryDelayMicroseconds `div` 1000000)
             <> " seconds"
             )
           threadDelay retryDelayMicroseconds
@@ -277,7 +288,7 @@ pollOnce token chatId' =
            , configTelegramPollTimeoutSecs = timeoutSecs
            }
        } <- lift ask
-  mlastUpdateId <- exceptTMaybeT dbQueryError
+  mlastUpdateId <- ExceptT
     $ withDBTransaction "V1.TelegramMirror.pollOnce.offset"
     $ getPollOffsetTx chatId'
   let request = defaultGetUpdatesRequest
@@ -307,25 +318,38 @@ pollOnce token chatId' =
           -- service does not follow: leaving a gap would have telegram
           -- send them again on every poll, forever
           newOffset = maximum (map updateId updates)
-      (stored, connected) <- exceptTMaybeT dbQueryError
-        $ withDBTransaction "V1.TelegramMirror.pollOnce.store" $ do
-            written <- mapM store mirrored
-            redeemed <- mapM (redeem now) connectAttempts
-            advancePollStateTx chatId' newOffset now
-            return $! (catMaybes written, redeemed)
-      lift $ do
-          mapM_ (tell token (manager, apiURL)) connected
-          -- after the transaction, never inside it: a connection told
-          -- about a message, which the transaction then failed to
-          -- write, would be told about something nobody can read
-          --
-          -- published without withLiveEventOrder, which serialises
-          -- changes of offers, contracts and balances so a connection
-          -- never sees an older one after a newer. The chat is none of
-          -- those and orders itself by the group's own message ids, and
-          -- taking that lock would make a slow poll hold up accepting
-          -- an offer
-          mapM_ announce stored
+      -- the write and the announcing of it under one lock, which the
+      -- moderator's delete takes as well: it writes its own row and
+      -- publishes chat.deleted the same way, and interleaved the two put
+      -- a message on a connection after the deletion of it -- text, which
+      -- has been removed, coming back. The message ids cannot order them,
+      -- as both name the same message
+      --
+      -- telegram's own calls stay outside it: the poll above holds a
+      -- request open for as long as it is configured to, and 'tell' is a
+      -- send to telegram
+      connected <- withTelegramChatOrderE $ do
+        (stored, names, redeemed) <- ExceptT
+          $ withDBTransaction "V1.TelegramMirror.pollOnce.store" $ do
+              rows <- mapM store mirrored
+              claimed <- mapM (redeem now) connectAttempts
+              advancePollStateTx chatId' newOffset now
+              let written = catMaybes rows
+              -- the op energy names of these senders, read in the same
+              -- transaction, so an announced message carries the name a
+              -- read of the feed would give it. Without this a sender,
+              -- who has connected their telegram, is shown under their
+              -- telegram name live and under their op energy name after
+              -- a reload -- the same message, read two ways
+              senderNames <- opEnergyNamesTx
+                $! mapMaybe (telegramGroupMessageSenderId . fst) written
+              return $! (written, senderNames, claimed)
+        -- after the transaction, never inside it: a connection told
+        -- about a message, which the transaction then failed to write,
+        -- would be told about something nobody can read
+        lift $ mapM_ (announce names) stored
+        return redeemed
+      lift $ mapM_ (tell token (manager, apiURL)) connected
       return $! length updates
   where
     redeem now (privateChatId, senderId', code) = do
@@ -345,9 +369,13 @@ pollOnce token chatId' =
       return ()
     -- only what was actually written is announced: a redelivery, which the
     -- unique constraint turned into nothing, must not be announced twice
-    announce (row, wasEdit) = publishLiveEvent $! broadcast
+    announce names (row, wasEdit) = publishLiveEvent $! broadcast
       ( ( if wasEdit then LiveMessageTelegramEdited else LiveMessageTelegramMessage
-        ) $! telegramMessageInfoOf Nothing row
+        ) $! telegramMessageInfoOf
+               ( telegramGroupMessageSenderId row
+                 >>= flip Map.lookup names
+               )
+               row
       )
     store message
       | mirroredIsEdit message =
@@ -438,9 +466,11 @@ reconcileDeletions state token chatId' = do
     $ withDBTransaction "V1.TelegramMirror.reconcileDeletions"
     $ messagesToReconcileTx chatId' reconcileBatch
   case mrows of
-    Nothing -> runAppT state $ runLogging $ $(logWarn)
-      "reconcileDeletions: the messages to sweep could not be read"
-    Just rows -> do
+    Left err -> runAppT state $ runLogging $ $(logWarn)
+      ( "reconcileDeletions: the messages to sweep could not be read: "
+      <> describeError err
+      )
+    Right rows -> do
       startedAt <- getCurrentTime
       sweep (manager, apiURL, startedAt) reconcileGoneLimit rows
   where
@@ -488,21 +518,37 @@ reconcileDeletions state token chatId' = do
       -- the DB's clock, not this process's: a stored time has to agree
       -- with what a later read of it returns
       goneAt <- runAppT state getCurrentTimeDB
-      mdone <- runAppT state
-        $ withDBTransaction "V1.TelegramMirror.reconcileDeletions.hide"
-        $ markTelegramMessageGoneTx chatId' messageId' goneAt
-      case mdone of
-        Nothing -> runAppT state $ runLogging $ $(logWarn)
-          ( "reconcileDeletions: message " <> tshow messageId'
-          <> " has gone from the group but could not be marked as removed"
-          )
-        Just () -> do
-          runAppT state $ publishLiveEvent $! broadcast
-            (LiveMessageTelegramDeleted (TelegramMessageID (tshow messageId')))
-          runAppT state $ runLogging $ $(logInfo)
-            ( "reconcileDeletions: message " <> tshow messageId'
-            <> " was removed in telegram and is no longer shown"
+      -- the third writer of the chat, so it takes the same lock as the
+      -- poll and the moderator's delete: it marks a row and announces
+      -- what it marked, and interleaved with the poll the deletion is
+      -- published before a message, which was already committed, so a
+      -- reader would be shown text the group no longer has. The probe of
+      -- telegram above stays outside the lock
+      mdone <- runAppT state $ withTelegramChatOrder $ do
+        edone <- withDBTransaction
+          "V1.TelegramMirror.reconcileDeletions.hide"
+          $ markTelegramMessageGoneTx chatId' messageId' goneAt
+        -- announced only where a row changed: a message, which a
+        -- moderator had already removed, is not news and announcing it
+        -- again would say it twice
+        case edone of
+          Right changed | changed > 0 -> publishLiveEvent $! broadcast
+            ( LiveMessageTelegramDeleted
+                (TelegramMessageID (tshow messageId'))
             )
+          _ -> return ()
+        return edone
+      case mdone of
+        Left err -> runAppT state $ runLogging $ $(logWarn)
+          ( "reconcileDeletions: message " <> tshow messageId'
+          <> " has gone from the group but could not be marked as removed: "
+          <> describeError err
+          )
+        Right 0 -> return ()
+        Right _ -> runAppT state $ runLogging $ $(logInfo)
+          ( "reconcileDeletions: message " <> tshow messageId'
+          <> " was removed in telegram and is no longer shown"
+          )
 
 -- | asks telegram, now and then, whether the bot is still in the group.
 --
@@ -582,7 +628,7 @@ connectAttemptOf update = do
   body <- messageText message
   code <- Text.stripPrefix "/start " (Text.strip body)
   let trimmed = Text.strip code
-  _ <- if Text.null trimmed then Nothing else Just ()
+  guard (not (Text.null trimmed))
   return (chatId (messageChat message), userId sender, trimmed)
 
 -- | telegram's seconds since the epoch, as a time this service can store

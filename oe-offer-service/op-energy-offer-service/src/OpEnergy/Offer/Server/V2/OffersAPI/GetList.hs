@@ -21,6 +21,7 @@ import           Data.OpEnergy.Offer.API.V1.OfferInfo(PaginatedOffers(..))
 
 import           OpEnergy.Offer.Server.V1.Class(AppM, State(..), profile, runLogging)
 import           OpEnergy.Offer.Server.V1.Offer
+import           OpEnergy.Offer.Server.V1.Paging(pageOffset)
 
 import           OpEnergy.Error(eitherThrowJSON, runExceptPrefixT, CallstackError)
 
@@ -47,8 +48,10 @@ getList
 getList mStatus mCreator mPage mLimit =
   let name = "V2.OffersAPI.GetList.getList"
   in profile name $ runExceptPrefixT name $ do
-  State{ offerDBPool = pool, currentTip = currentTipV } <- lift ask
-  mTip <- liftIO $ TVar.readTVarIO currentTipV
+  State{ offerDBPool = pool
+       , currentUnconfirmedTip = currentUnconfirmedTipV
+       } <- lift ask
+  mTip <- liftIO $ TVar.readTVarIO currentUnconfirmedTipV
   let page = maybe 1 fromPositive mPage
       limit = maybe defaultLimit (min maxLimit . fromPositive) mLimit
       statusFilter = maybe [] (\s -> [ OfferStatus ==. s ]) mStatus
@@ -56,7 +59,14 @@ getList mStatus mCreator mPage mLimit =
       filters = statusFilter ++ creatorFilter
   liftIO $ flip runSqlPersistMPool pool $ do
     totalCountV <- count filters
-    offerRows <- selectList filters [ Desc OfferCreated, LimitTo limit, OffsetBy ((page - 1) * limit) ]
+    offerRows <- case pageOffset page limit of
+      -- a page, whose offset does not fit, is past every offer there is
+      Nothing -> return []
+      Just offset -> selectList filters
+        [ Desc OfferCreated
+        , LimitTo limit
+        , OffsetBy offset
+        ]
     -- fetch contracts related to the offers on this page
     let offerKeys = map entityKey offerRows
     contractRows <- case offerKeys of

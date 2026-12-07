@@ -57,12 +57,6 @@ getConnection config = do
     migrateOfferDBSchema config
     printMigration migrateOffer
     runMigration migrateOffer
-    -- the offer list reads the contracts of its offers by offer_id, and
-    -- persistent creates no index for a foreign key. For both new and
-    -- existing DBs
-    rawExecute
-      "CREATE INDEX IF NOT EXISTS contract_offer_id_idx ON contract (offer_id)"
-      []
     -- creates platform_stats table, for both new and existing DBs
     printMigration migratePlatformStats
     runMigration migratePlatformStats
@@ -74,10 +68,26 @@ getConnection config = do
     printMigration migrateTelegramMessage
     runMigration migrateTelegramMessage
 
-    -- creates the table, which ties a telegram account to an op energy
+    -- creates the tables, which tie a telegram account to an op energy
     -- one, for both new and existing DBs
     printMigration migrateTelegramLink
+    dedupeTelegramLinkCodes
     runMigration migrateTelegramLink
+
+  -- the indexes of the contract table, built after the migration and
+  -- outside its transaction.
+  --
+  -- CONCURRENTLY, because a plain CREATE INDEX holds a lock for as long as
+  -- it takes to read the table, and every insert and update of a contract
+  -- waits on it: on a table with a history behind it a restart of this
+  -- service would stop an accept from being recorded until the build
+  -- finished. CONCURRENTLY can not run inside a transaction block, which
+  -- is what runSqlPoolNoTransaction is here for.
+  --
+  -- A build, which fails, leaves the index behind marked invalid, and
+  -- IF NOT EXISTS then finds it and skips it. Clearing that is a DROP
+  -- INDEX by hand, which is the price of not locking the table on a start
+  liftIO $ runSqlPoolNoTransaction createContractIndexes pool Nothing
 
   return pool
   where
@@ -87,6 +97,73 @@ getConnection config = do
       <> " user=" <> configDBUser config
       <> " dbname=" <> configDBName config
       <> " password=" <> configDBPassword config
+
+-- | the indexes, which are not declared by a model: persistent creates
+-- none for a foreign key, and none for the order a listing pages by.
+--
+-- Built for new and existing DBs alike, so a deployment, which has run
+-- before, gains them on its next start.
+createContractIndexes
+  :: MonadIO m
+  => ReaderT SqlBackend m ()
+createContractIndexes = do
+  -- the offer list reads the contracts of its offers by offer_id
+  rawExecute
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS contract_offer_id_idx\
+    \ ON contract (offer_id)"
+    []
+  -- the contracts listing pages by target block, with the id breaking the
+  -- tie of two contracts of the same one, so this is the order it reads.
+  -- Ascending covers both directions the listing asks for -- a settled
+  -- section reads the newest first -- as postgres reads an index backwards
+  -- as readily as forwards. Without it each page is a sequential scan of
+  -- the whole table and a sort, and so is the count beside it
+  rawExecute
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS\
+    \ contract_target_block_id_idx ON contract (target_block, id)"
+    []
+  -- the same listing of one status only. The status is the leading column,
+  -- so this index is read in order for that filter, which the index above
+  -- can not do: ordered by target block it would have to walk and discard
+  -- every contract of the other statuses
+  rawExecute
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS\
+    \ contract_status_target_block_id_idx\
+    \ ON contract (status, target_block, id)"
+    []
+
+-- | leaves one code per account in telegram_link_code, so that the unique
+-- on the account, which 'migrateTelegramLink' adds, can be created.
+--
+-- The table is older than that unique, and the code, which filled it,
+-- deleted the account's row and inserted a new one -- two requests, which
+-- arrived together, both deleted nothing and both inserted, the race
+-- 'OpEnergy.Offer.Server.V1.TelegramLink.putLinkCodeTx' describes. So a
+-- deployment, which has run before, can hold two codes for one account,
+-- and postgres refuses to create the constraint while it does: the
+-- migration fails and the service does not start, which a deployment finds
+-- out only when the new binary is already the one running.
+--
+-- The newest code of each account is the one kept, as it is the one its
+-- owner was last handed; what goes is a code, which asking for a
+-- replacement was meant to have revoked. Runs in the migration's own
+-- transaction, so a migration, which fails for another reason, does not
+-- leave the codes deleted either.
+--
+-- A no-op on a DB, where the table is created by the migration itself, and
+-- on every start after the constraint is in place
+dedupeTelegramLinkCodes
+  :: MonadIO m
+  => ReaderT SqlBackend m ()
+dedupeTelegramLinkCodes = rawExecute
+  "DO $$ BEGIN\
+  \  IF to_regclass('telegram_link_code') IS NOT NULL THEN\
+  \    DELETE FROM telegram_link_code WHERE id NOT IN\
+  \      ( SELECT MAX(id) FROM telegram_link_code\
+  \        GROUP BY person_u_u_i_d );\
+  \  END IF;\
+  \END $$"
+  []
 
 offerDBMigrations :: [( Config -> ReaderT
                                   SqlBackend
@@ -118,8 +195,10 @@ migration0_addOfferV2ColumnsAndContractTable _config = do
   rawExecute "ALTER TABLE offer ADD COLUMN IF NOT EXISTS total_contracts INT8 NOT NULL DEFAULT 1" []
   rawExecute "ALTER TABLE offer ADD COLUMN IF NOT EXISTS matched_count INT8 NOT NULL DEFAULT 0" []
   rawExecute "ALTER TABLE offer ADD COLUMN IF NOT EXISTS created_at_block INT8 NOT NULL DEFAULT 0" []
-  -- set takerStakeSats = totalPot - makerStakeSats for all existing rows
-  rawExecute "UPDATE offer SET taker_stake_sats = 100000 - maker_stake_sats" []
+  -- set takerStakeSats = totalPot - makerStakeSats, clamped to [1, totalPot-1]
+  rawExecute "UPDATE offer SET taker_stake_sats = GREATEST(1, 100000 - LEAST(maker_stake_sats, 99999))" []
+  -- clamp any out-of-range maker stakes to [1, 99999]
+  rawExecute "UPDATE offer SET maker_stake_sats = LEAST(GREATEST(maker_stake_sats, 1), 99999)" []
   -- map old statuses that now belong to ContractStatus
   rawExecute "UPDATE offer SET status = 'filled' WHERE status IN ('accepted', 'confirming', 'settled')" []
   transactionSave

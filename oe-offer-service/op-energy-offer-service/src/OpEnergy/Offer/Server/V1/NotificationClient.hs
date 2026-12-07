@@ -29,10 +29,17 @@ import qualified Control.Exception.Safe as E
 import           Control.Monad.IO.Class (MonadIO, liftIO)
 import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans.Reader (ask)
+import           System.Timeout (timeout)
 import qualified Data.ByteString.Short as BS (fromShort)
 import           Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TE
+import           Data.Text.Show (tshow)
+import           Servant.Client
+                 ( ClientError(..)
+                 )
+import           Servant.Client.Core (responseStatusCode)
+import           Network.HTTP.Types.Status (statusCode)
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
@@ -100,11 +107,22 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
         , link = mlink
         , reference = mreference
         }
+  -- bounded, because the callers are the scheduler's sweeps and they call
+  -- this inline, once per account, after the change it describes. The
+  -- client builds a connection of its own per call with the default
+  -- thirty second timeout, so an account service, which accepts
+  -- connections and does not answer, would hold a settlement sweep for
+  -- thirty seconds times every contract it settled -- and the expiries
+  -- behind it wait for that
   eresult <- liftIO $! E.handle onConnectException $ do
-    eclientResult <- Client.withClientEither url
-      (Client.createNotification secret request)
-    return $! either (Left . Text.pack . show) (Right . notification)
-      eclientResult
+    mclientResult <- timeout notifyTimeoutMicroseconds
+      $ Client.withClientEither url
+          (Client.createNotification secret request)
+    return $! case mclientResult of
+      Nothing -> Left "the account service did not answer in time"
+      Just eclientResult ->
+        either (Left . describeClientError) (Right . notification)
+          eclientResult
   case eresult of
     -- announced on this service's websocket as well as written, so a
     -- client, which is connected, is shown it at once rather than at its
@@ -121,7 +139,7 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
   where
     onConnectException
       :: SomeException -> IO (Either Text NotificationInfo)
-    onConnectException err = return $! Left (Text.pack (show err))
+    onConnectException err = return $! Left (describeException err)
 
 -- | tells the given account about one of its offers.
 --
@@ -175,3 +193,47 @@ notifyAboutContract person offerId contractId kindV titleV bodyV =
 whenCredited :: Applicative f => Either e a -> f () -> f ()
 whenCredited (Left _) _ = pure ()
 whenCredited (Right _) act = act
+
+-- | how long one notification may take before it is given up on.
+--
+-- Short, and deliberately shorter than the client's own thirty seconds:
+-- what waits behind it is the rest of a scheduler tick -- the other
+-- settlements of the same sweep, and the expiries after them -- and none
+-- of those should be held up by an account service, which is not
+-- answering. A notification, which is given up on, is logged and lost,
+-- which is the trade every notification here already makes: the thing it
+-- describes has happened and can be read from what it happened to.
+notifyTimeoutMicroseconds :: Int
+notifyTimeoutMicroseconds = 5 * 1000000
+
+-- | describes a failed call by its status alone.
+--
+-- Never the ClientError itself and never the exception. A
+-- 'FailureResponse' carries the request it was made from, whose headers
+-- carry X-Internal-Service-Secret -- the secret, which also authorises a
+-- balance adjustment -- and showing either would write it into this
+-- service's log. What is left is enough for the one thing this log line
+-- is for: telling an account service, which refused, from one, which
+-- could not be reached.
+describeClientError :: ClientError -> Text
+describeClientError (FailureResponse _ response) =
+  "the account service answered "
+  <> tshow (statusCode (responseStatusCode response))
+describeClientError (DecodeFailure _ _) =
+  "the account service's answer could not be read"
+describeClientError (UnsupportedContentType _ _) =
+  "the account service answered in an unexpected format"
+describeClientError (InvalidContentTypeHeader _) =
+  "the account service answered in an unexpected format"
+describeClientError (ConnectionError _) =
+  "could not reach the account service"
+
+-- | describes an exception from a call without repeating it.
+--
+-- An exception thrown out of a client call carries the request too --
+-- http-client's own exceptions hold it -- so nothing of the exception is
+-- written. What it would add is the reason the connection failed, and a
+-- notification, which did not reach the account service, is already the
+-- whole of what this log line has to say.
+describeException :: SomeException -> Text
+describeException _ = "could not reach the account service"

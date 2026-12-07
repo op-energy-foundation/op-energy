@@ -33,8 +33,8 @@ import           OpEnergy.Error
 import           OpEnergy.ExceptMaybe (exceptTMaybeT)
 
 -- | refuses the call unless the token belongs to a moderator, and returns
--- that moderator so the handler can record who acted without looking the
--- same account up a second time.
+-- that moderator so the handler can tell it apart from the account it is
+-- acting on without looking the same account up a second time.
 --
 -- A banned account is not found by 'mgetPersonByAccountToken' at all, so a
 -- banned moderator is refused here as an unknown account.

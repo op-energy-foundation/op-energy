@@ -20,19 +20,20 @@ module OpEnergy.Offer.Server.V2.Confirming
   ( notifyConfirmingContracts
   ) where
 
-import           Control.Monad (forM, when)
-import           Control.Monad.IO.Class (MonadIO)
-import           Data.Maybe (fromMaybe)
+import           Control.Monad(forM, when)
+import           Control.Monad.IO.Class(liftIO, MonadIO)
+import           Control.Monad.Trans(lift)
+import           Control.Monad.Trans.Except(ExceptT(..))
 import qualified Data.Text as Text
 
 import           Database.Persist.Postgresql
-import           Prometheus (MonadMonitor)
+import           Prometheus(MonadMonitor)
 
-import           Data.OpEnergy.API.V1.Block (BlockHeight)
-import           Data.OpEnergy.API.V1.Natural (fromNatural)
+import           Data.OpEnergy.API.V1.Block(BlockHeight)
+import           Data.OpEnergy.API.V1.Natural(fromNatural)
 import           Data.OpEnergy.Account.API.V2.NotificationKind
-                 ( NotificationKind(..)
-                 )
+                   ( NotificationKind(..)
+                   )
 import           Data.OpEnergy.Account.API.V2.NotificationText
                  ( groupedNumber
                  )
@@ -41,18 +42,27 @@ import           Data.OpEnergy.Offer.API.V1.ContractStatus
                  )
 import qualified Data.OpEnergy.Offer.API.V1.Constants as C
 
+import           OpEnergy.Error
+                 ( CallstackError, runExceptPrefixT
+                 )
 import           OpEnergy.Offer.Server.V1.Class
                  ( AppT, profile, withDBTransaction
                  )
 import qualified OpEnergy.Offer.Server.V1.NotificationClient
                  as NotificationClient
 import           OpEnergy.Offer.Server.V1.Offer
-import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
+import           OpEnergy.Offer.Server.V1.Time(getCurrentTimeDB)
 
 -- | tells both sides of every live contract, whose target block the chain
 -- has now reached and which has not been told yet, that it is confirming.
 --
--- Returns how many contracts were told about by this call.
+-- Answers how many contracts were told about by this call.
+--
+-- A failure of the query, which looks for them, is returned rather than
+-- counted as nothing to do: the sweep runs again on the next tick either
+-- way, but the scheduler is told the difference between a tick, which
+-- found no contract starting to confirm, and a tick, which could not
+-- look.
 --
 -- A contract is claimed before it is told about, not after, so a tick,
 -- which overlaps the one before it, finds nothing left to claim rather
@@ -63,13 +73,14 @@ import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
 notifyConfirmingContracts
   :: (MonadIO m, MonadMonitor m)
   => BlockHeight
-  -> AppT m Int
+  -> AppT m (Either CallstackError Int)
 notifyConfirmingContracts tipHeight =
-  let name = "V2.Confirming.notifyConfirmingContracts"
-  in profile name $ do
-  now <- getCurrentTimeDB
-  -- a failed query is logged by withDBTransaction; the sweep retries next tick
-  contracts <- fromMaybe [] <$> withDBTransaction "selectConfirming"
+    let name = "V2.Confirming.notifyConfirmingContracts"
+    in profile name $ runExceptPrefixT name $ do
+  now <- liftIO getCurrentTimeDB
+  -- the sweep has nothing to work from when this fails, so it stops here
+  -- instead of reading a failed query as "no contract is confirming"
+  contracts <- ExceptT $ withDBTransaction "selectConfirming"
     ( selectList
       [ ContractStatus ==. Live
       , ContractTargetBlock <=. tipHeight
@@ -83,7 +94,12 @@ notifyConfirmingContracts tipHeight =
     -- claimed by the update, which spends the claim: the predicate names
     -- the unclaimed state, so of two ticks reaching the same contract
     -- only one changes a row and only that one tells anybody
-    claimed <- fromMaybe 0 <$> withDBTransaction "claimConfirming"
+    --
+    -- A failed claim is read as "not claimed" and the sweep carries on
+    -- with the contracts after it, as one contract, which could not be
+    -- claimed, is no reason to tell nobody about the rest.
+    -- withDBTransaction has logged it
+    eclaimed <- lift $ withDBTransaction "claimConfirming"
       ( updateWhereCount
         [ ContractId ==. contractId
         -- the status is named again here, not only in the select above:
@@ -94,7 +110,9 @@ notifyConfirmingContracts tipHeight =
         ]
         [ ContractConfirmingNotifiedAt =. Just now ]
       )
-    when (claimed == 1) $ notifyConfirming tipHeight contractId contractVal
+    let claimed = either (const 0) id eclaimed
+    when (claimed == 1)
+      $ lift $ notifyConfirming tipHeight contractId contractVal
     return (claimed == 1)
   return $! length (filter id results)
 
@@ -126,8 +144,6 @@ notifyConfirming tipHeight contractId contractVal
     -- the same count the contract itself reports, from 'liveConfirmations':
     -- a user told one number here and shown another on the trade would be
     -- reading about two different things
-    -- never clamped: the guard above returns before this is shown when
-    -- it has reached the required count
     confirmations =
       liveConfirmations tipHeight (contractTargetBlock contractVal)
     body = Text.concat

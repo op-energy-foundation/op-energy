@@ -32,8 +32,14 @@ newtype UUID a = UUID { unUUID:: ShortByteString}
 
 instance ToJSON (UUID a) where
   toJSON (UUID s) = toJSON $! TE.decodeUtf8 $! BS.fromShort s
+-- | a uuid arriving in a JSON body is checked as it is read, for the
+-- reason the 'FromHttpApiData' instance below gives: 'verifyUUID' calls
+-- 'error', and a bad uuid read with it is a thunk, which blows up
+-- wherever it is first forced -- inside a DB transaction, as a rule --
+-- and is answered with a 500 for what is a caller sending a malformed
+-- identifier.
 instance FromJSON (UUID a) where
-  parseJSON = withText "UUID" $ pure . verifyUUID
+  parseJSON = withText "UUID" $ either (fail . T.unpack) pure . everifyUUID
 instance Show a => ToSchema (UUID a) where
   declareNamedSchema proxy = genericDeclareNamedSchema defaultSchemaOptions proxy
     & mapped.schema.description ?~ (T.unlines
