@@ -35,17 +35,21 @@ getMine token =
   let name = "V2.OffersAPI.GetMine.getMine"
   in profile name $ runExceptPrefixT name $ do
   (AccountV2.WhoAmIResult personUUIDV _displayName _balance _freeSats
-    _role) <-
+     _role) <-
     ExceptT $ AccountClient.verifyAccountToken token
-  State{ offerDBPool = pool, currentTip = currentTipV } <- lift ask
-  mTip <- liftIO $ TVar.readTVarIO currentTipV
+  State{ offerDBPool = pool
+       , currentUnconfirmedTip = currentUnconfirmedTipV
+       } <- lift ask
+  mTip <- liftIO $ TVar.readTVarIO currentUnconfirmedTipV
+  -- TODO: expose pagination params in the API type (mid-term)
+  let maxResults = 200
   (offerRows, contractRows) <- liftIO $ flip runSqlPersistMPool pool $ do
-    os <- selectList [ OfferPersonUUID ==. personUUIDV ] [ Desc OfferCreated ]
+    os <- selectList [ OfferPersonUUID ==. personUUIDV ] [ Desc OfferCreated, LimitTo maxResults ]
     cs <- selectList
       ( [ ContractMakerUUID ==. personUUIDV ]
         ||. [ ContractTakerUUID ==. personUUIDV ]
       )
-      [ Desc ContractMatchedAt ]
+      [ Desc ContractMatchedAt, LimitTo maxResults ]
     return (os, cs)
   let assignRole entity =
         let c = entityVal entity

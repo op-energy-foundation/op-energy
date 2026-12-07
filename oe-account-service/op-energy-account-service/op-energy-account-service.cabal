@@ -58,6 +58,8 @@ library
                    , OpEnergy.Account.Server.V1.AccountService
                    , OpEnergy.Account.Server.V1.Person
                    , OpEnergy.Account.Server.V1.LedgerEntry
+                   , OpEnergy.Account.Server.V1.ModerationLog
+                   , OpEnergy.Account.Server.V1.WalletInvoiceReservation
                    , OpEnergy.Account.Server.V1.Notification
                    , OpEnergy.Account.Server.V1.WalletPayment
                    , OpEnergy.Account.Server.V1.FreeSatsCheck
@@ -216,6 +218,7 @@ test-suite op-energy-account-service-test
                     , op-energy-account-service
                     , op-energy-account-api
                     , persistent
+                    , text
     ghc-options:    -Wall -Werror
     default-extensions:       OverloadedStrings
                             , NumericUnderscores

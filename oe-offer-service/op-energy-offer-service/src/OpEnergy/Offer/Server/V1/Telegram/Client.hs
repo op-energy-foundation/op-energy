@@ -44,11 +44,12 @@ module OpEnergy.Offer.Server.V1.Telegram.Client
   , messageStillThere
   , newTelegramManager
   , withTelegram
+  , withTelegramSaying
   ) where
 
 import           Data.Aeson
 import           Data.Int (Int64)
-import           Data.Maybe (fromMaybe)
+import           Data.Maybe (fromMaybe, isJust)
 import           Data.Proxy (Proxy(..))
 import           Data.Text (Text)
 import qualified Data.Text as Text
@@ -158,14 +159,31 @@ data Message = Message
   }
   deriving (Show, Eq)
 instance FromJSON Message where
-  parseJSON = withObject "Message" $ \v -> Message
-    <$> v .: "message_id"
-    <*> v .: "chat"
-    <*> v .:? "from"
-    <*> v .:? "sender_chat"
-    <*> v .: "date"
-    <*> v .:? "edit_date"
-    <*> v .:? "text"
+  parseJSON = withObject "Message" $ \v -> do
+    messageIdV <- v .: "message_id"
+    chatV <- v .: "chat"
+    mfrom <- v .:? "from"
+    msenderChat <- v .:? "sender_chat"
+    dateV <- v .: "date"
+    meditDate <- v .:? "edit_date"
+    mtext <- v .:? "text"
+    return $! Message
+      { messageId = messageIdV
+      , messageChat = chatV
+      -- a message with a sender_chat was not sent by a person: it is an
+      -- anonymous administrator, or the group itself. telegram still fills
+      -- "from" in that case, with a stand-in account of its own called
+      -- "Group Anonymous Bot", for clients, which predate sender_chat.
+      -- Kept, it would be shown as the sender's name and offered as the
+      -- account to ban -- a shared stand-in, which belongs to nobody, so
+      -- banning it would catch every anonymous administrator at once and
+      -- the person, who actually spoke, not at all
+      , messageFrom = if isJust msenderChat then Nothing else mfrom
+      , messageSenderChat = msenderChat
+      , messageDate = dateV
+      , messageEditDate = meditDate
+      , messageText = mtext
+      }
 
 -- | one update. @message@ and @edited_message@ are both absent from updates
 -- this service does not follow, which are ignored rather than refused: the
@@ -214,8 +232,11 @@ botUserIdOf token =
 --
 -- @first_name@ is the only name telegram always has, so it is what a sender
 -- is shown as, with the last name where there is one. A message with no
--- sender was sent by an anonymous administrator, and carries the group
--- instead, so the group's title is what it is shown under.
+-- sender was sent by an anonymous administrator or by the group itself: it
+-- carries the group instead, so the group's title is what it is shown
+-- under. telegram does fill @from@ for those messages, with a stand-in
+-- account of its own, but 'FromJSON' drops it there -- see 'Message' --
+-- so what arrives here has a sender only where a person sent it.
 --
 -- Example:
 --
@@ -438,6 +459,46 @@ withTelegram manager url call = do
     Right (Left clientError) ->
       Left $! telegramRequestFailed (describeClientError clientError)
     Right (Right result) -> Right result
+
+-- | runs one call against telegram and keeps what telegram said when it
+-- refused, so a caller can tell one refusal from another.
+--
+-- 'withTelegram' cannot be used for that. telegram answers a refusal with
+-- a 4xx and its reason in the body, servant reads any 4xx as a client
+-- error, and 'withTelegram' turns that into the status alone -- so a
+-- caller, which wants to know which refusal it was, never sees the words.
+-- A delete of a message past telegram's two day window is the case, which
+-- needs them: it is the one refusal, which is an answer rather than an
+-- outage.
+--
+-- The body is telegram's own JSON and carries no request, so unlike the
+-- 'ClientError' it can be read and repeated without printing the token.
+-- A refusal, whose body is not telegram's envelope, stays a failure: it
+-- did not come from telegram's API and nothing can be concluded from it.
+--
+-- Example:
+--
+-- > withTelegramSaying manager apiURL (deleteMessage path request)
+withTelegramSaying
+  :: FromJSON a
+  => Manager
+  -> BaseUrl
+  -> ClientM (TelegramResponse a)
+  -> IO (Either CallstackError (TelegramResponse a))
+withTelegramSaying manager url call = do
+  eresult <- E.tryAny $ runClientM call (mkClientEnv manager url)
+  return $! case eresult of
+    -- deliberately not the exception: it carries the request, and the
+    -- request carries the token
+    Left _ -> Left $! telegramRequestFailed "could not reach telegram"
+    Right (Right result) -> Right result
+    Right (Left clientError@(FailureResponse _ response)) ->
+      case decode (responseBody response) of
+        Just said -> Right said
+        Nothing ->
+          Left $! telegramRequestFailed (describeClientError clientError)
+    Right (Left clientError) ->
+      Left $! telegramRequestFailed (describeClientError clientError)
 
 -- | whether one message is still in the group.
 data MessagePresence

@@ -10,6 +10,7 @@ module OpEnergy.Offer.Server.V2.TelegramAPI.Unlink
   , unlink
   ) where
 
+import           Control.Monad.Trans.Except (ExceptT(..))
 import           Control.Monad.Logger (logError)
 
 import           Servant (NoContent(..))
@@ -23,8 +24,8 @@ import           OpEnergy.Offer.Server.V2.TelegramAPI.CheckModerator
                  ( whoIsCalling
                  )
 import           OpEnergy.Error
-                 ( CallstackError, dbQueryError, eitherThrowJSON
-                 , exceptTMaybeT, runExceptPrefixT
+                 ( CallstackError, eitherThrowJSON
+                 , runExceptPrefixT
                  )
 
 -- | POST a disconnect
@@ -45,6 +46,6 @@ unlink token =
     let name = "V2.TelegramAPI.Unlink.unlink"
     in profile name $ runExceptPrefixT name $ do
   (personUUID', _displayName) <- whoIsCalling token
-  exceptTMaybeT dbQueryError
+  ExceptT
     $ withDBTransaction "V2.TelegramAPI.Unlink" $ unlinkPersonTx personUUID'
   return NoContent

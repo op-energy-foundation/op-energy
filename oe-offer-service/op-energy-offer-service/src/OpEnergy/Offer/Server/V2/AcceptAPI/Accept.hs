@@ -8,14 +8,13 @@ module OpEnergy.Offer.Server.V2.AcceptAPI.Accept
   ) where
 
 import           Control.Monad(unless, when)
-import           Data.Maybe(isNothing)
 import           Control.Monad.Trans.Reader(ask)
 import           Control.Monad.Trans(lift)
 import           Control.Monad.Trans.Except(ExceptT(..), throwE)
 import           Control.Monad.IO.Class(MonadIO, liftIO)
 import           Control.Monad.Logger(logError)
 import           Data.Text(Text)
-import qualified Data.Text as Text
+import qualified Data.Text as T
 
 import           Database.Persist.Postgresql
 
@@ -39,6 +38,7 @@ import           OpEnergy.Offer.Server.V1.Time(getCurrentTimeDB)
 import           Data.Time.Clock(addUTCTime)
 import           OpEnergy.Offer.Server.V1.Class
                    ( AppM, AppT, State(..), profile, runLogging
+                   , withDBTransaction
                    )
 import           OpEnergy.Offer.Server.V1.Config(Config(..))
 import qualified OpEnergy.Offer.Server.V1.AccountClient as AccountClient
@@ -47,8 +47,8 @@ import           Data.OpEnergy.Account.API.V2.BalanceAdjustResult
                  ( BalanceAdjustResult(..)
                  )
 import           Data.OpEnergy.Account.API.V2.FundsKind(FundsKind(..))
-import           Data.OpEnergy.Account.API.V2.LedgerReason(LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.Offer
+import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
 import           OpEnergy.Offer.Server.V1.OfferService(isOfferAcceptableAt)
 import           OpEnergy.Offer.Server.V1.LiveEvent
                    ( broadcastWithBalances
@@ -63,7 +63,7 @@ import qualified OpEnergy.Offer.Server.V1.NotificationClient
 
 import           OpEnergy.Error
                    ( eitherThrowJSON, runExceptPrefixT
-                   , exceptTMaybeT
+                   , exceptTMaybeT, describeError
                    , CallstackError, invalidRequest
                    , offerNotFound, offerNotOpen, offerFilled
                    , offerExpired, offerChanged, cannotAcceptOwnOffer
@@ -90,9 +90,9 @@ accept idText token =
     takerFreeBalance _role) <-
     ExceptT $ AccountClient.verifyAccountToken token
 
-  State{ offerDBPool = pool, currentTip = currentTipV } <- lift ask
-  offerVal <- exceptTMaybeT offerNotFound
-    $! liftIO $ flip runSqlPersistMPool pool $ get key
+  State{ currentUnconfirmedTip = currentUnconfirmedTipV } <- lift ask
+  mofferVal <- ExceptT $ withDBTransaction "getOffer" $ get key
+  offerVal <- exceptTMaybeT offerNotFound $! return mofferVal
 
   when (offerStatus offerVal /= Open) $ throwE offerNotOpen
   when (fromNatural (offerMatchedCount offerVal) >= fromNatural (offerTotalContracts offerVal)) $ throwE offerFilled
@@ -115,7 +115,8 @@ accept idText token =
       && (offerFundsKind offerVal == FreeSats || takerStakesFreeSats)) $ do
     nowUTC <- getCurrentTimeDB
     let since = addUTCTime (negate (fromIntegral pairWindowSecs)) nowUTC
-    shared <- liftIO $ flip runSqlPersistMPool pool $ count
+    shared <- ExceptT $ withDBTransaction "countContractsSharedWithTaker"
+      $ count
       (   [ ContractMakerUUID ==. offerPersonUUID offerVal
           , ContractTakerUUID ==. takerUUIDV
           , ContractMatchedAt >=. since
@@ -130,13 +131,15 @@ accept idText token =
   -- The expiry sweep closes an offer, which can't be accepted anymore, but
   -- it runs once per scheduler tick, so it may not have run since the tip
   -- moved. Without a known tip, this can't be checked.
-  tip <- exceptTMaybeT chainTipUnknown $ liftIO $ TVar.readTVarIO currentTipV
+  tip <- exceptTMaybeT chainTipUnknown $ liftIO $ TVar.readTVarIO currentUnconfirmedTipV
   unless (isOfferAcceptableAt tip offerVal) $ throwE offerExpired
 
   -- balances and offers change from here on: in withLiveEventOrder, so the
   -- change's events are published in the order of the changes
   acceptedEntity <- withLiveEventOrderE $ do
-    BalanceAdjustResult (Sats takerBalance) takerFundsKindV <- ExceptT
+    -- free sats are spent first, and the answer says which pocket paid, so
+    -- a refund below returns the stake to the one it came out of
+    BalanceAdjustResult takerBalance takerFundsKindV <- ExceptT
       $ AccountClient.deductBalance takerUUIDV
         (Sats (offerTakerStakeSats offerVal)) Stake (Just (offerReference key))
 
@@ -164,20 +167,17 @@ accept idText token =
           , contractConfirmingNotifiedAt = Nothing
           }
 
-    -- Atomic: conditional increment + insert contract to prevent
-    -- two concurrent accepts from overselling the last slot.
+    -- Atomic: conditional increment then insert contract.
+    -- The CAS update prevents two concurrent accepts from overselling.
     let staleCount = offerMatchedCount offerVal
         newCount   = verifyNatural (fromNatural staleCount + 1)
-        isFilled   =
-          fromNatural newCount >= fromNatural (offerTotalContracts offerVal)
+        isFilled   = fromNatural newCount >= fromNatural (offerTotalContracts offerVal)
         -- the offer as the transaction below leaves it
         acceptedVal = offerVal
           { offerMatchedCount = newCount
           , offerStatus = if isFilled then Filled else Open
           }
-    mcontractKey <- liftIO $ flip runSqlPersistMPool pool $ do
-      -- conditional update — only succeeds if matchedCount has not
-      -- changed since we read it above
+    emContractKey <- lift $ withDBTransaction "acceptOfferTx" $ do
       bumped <- updateWhereCount
         [ OfferId ==. key
         , OfferMatchedCount ==. staleCount
@@ -185,48 +185,113 @@ accept idText token =
         ]
         [ OfferMatchedCount =. newCount ]
       if bumped /= 1
-        then return Nothing -- the slot is not ours: create no contract
+        then return Nothing
         else do
           cKey <- insert contractRow
-          -- transition to Filled when all contracts are matched
           when isFilled $
-            updateWhere
-              [ OfferId ==. key ]
-              [ OfferStatus =. Filled ]
+            update key [ OfferStatus =. Filled ]
           return (Just cKey)
 
-    -- if the conditional update matched 0 rows, another accept, a cancel or
-    -- the expiry sweep changed the offer first -- refund and report which
-    when (isNothing mcontractKey) $ do
-      _ <- lift $ AccountClient.creditBalance takerUUIDV
-        (Sats (offerTakerStakeSats offerVal))
-        (Sats (offerTakerStakeSats offerVal)) takerFundsKindV Refund
-        (Just (offerReference key))
-      mlatest <- liftIO $ flip runSqlPersistMPool pool $ get key
-      throwE $ case offerStatus <$> mlatest of
-        Just Open -> offerChanged -- another accept took a slot: try again
-        Just Filled -> offerFilled
-        Just Expired -> offerExpired
-        Just Cancelled -> offerNotOpen
-        Nothing -> offerNotFound
-    contractKey <- exceptTMaybeT offerFilled $ return mcontractKey
+    -- takes the taker's stake back, for an accept, which did not happen.
+    -- A refund, which fails itself, is logged for reconciliation: the
+    -- accept is answered with the error of its own failure either way
+    let refundTaker :: Text -> ExceptT CallstackError (AppT IO) ()
+        refundTaker reason = do
+          ecredited <- lift $ AccountClient.creditBalance takerUUIDV
+            (Sats (offerTakerStakeSats offerVal))
+            (Sats (offerTakerStakeSats offerVal)) takerFundsKindV Refund
+            (Just (offerReference key))
+          case ecredited of
+            Right _ -> return ()
+            Left err -> lift $ runLogging $ $(logError)
+              ( "accept: " <> reason <> " for offer "
+              <> T.pack (show (fromSqlKey key))
+              <> " but refund of "
+              <> T.pack (show (offerTakerStakeSats offerVal))
+              <> " sats failed, needs manual reconciliation: "
+              <> describeError err
+              )
 
-    let contractEntity = Entity contractKey contractRow
-    -- sent to every connection, so without yourRole
-    -- the maker's balance does not change on accept
-    lift $ publishLiveEvent $! broadcastWithBalances
-      (LiveMessageContractCreated
-        (contractInfoFromEntity Nothing (Just tip) contractEntity)
-      )
-      [(takerUUIDV, takerBalance)]
-    lift $ publishLiveEvent $! broadcast
-      (LiveMessageOfferChanged (offerInfoFromEntity (Entity key acceptedVal)))
-    return contractEntity
+    -- A Left from withDBTransaction does not say, that the transaction
+    -- rolled back: the handler there covers the whole runSqlPersistMPool,
+    -- the COMMIT included, so a connection, which drops after the commit,
+    -- is reported the same way as a query, which failed. The contract row
+    -- the transaction inserts says which of the two happened, so it is
+    -- looked for before the stake is given back. A lookup, which fails
+    -- itself, leaves the outcome unknown: the stake is then kept rather
+    -- than refunded against a contract, which may be live, and logged for
+    -- reconciliation
+    let committedContractKey
+          :: CallstackError
+          -> ExceptT CallstackError (AppT IO) (Maybe (Key Contract))
+        committedContractKey txErr = do
+          ekeys <- lift $ withDBTransaction "getAcceptedContract"
+            $ selectKeysList
+              [ ContractOfferId ==. key
+              , ContractTakerUUID ==. takerUUIDV
+              , ContractMatchedAt ==. now
+              ]
+              [ LimitTo 1 ]
+          case ekeys of
+            Right (contractKey:_) -> return $! Just contractKey
+            Right [] -> return Nothing
+            Left lookupErr -> do
+              lift $ runLogging $ $(logError)
+                ( "accept: the transaction for offer "
+                <> T.pack (show (fromSqlKey key))
+                <> " failed with: " <> describeError txErr
+                <> ", and whether it committed could not be read: "
+                <> describeError lookupErr
+                <> ", so the taker's stake of "
+                <> T.pack (show (offerTakerStakeSats offerVal))
+                <> " sats is kept and needs manual reconciliation"
+                )
+              throwE txErr
 
-  -- the maker is told after the accept has landed and its events are
-  -- published, and outside the order lock: the notification is a call to
-  -- the account service, and holding the lock across it would stop every
-  -- other change of this service for as long as that call takes
+    -- the stake is deducted by now, so every answer below refunds it first.
+    -- A transaction, which verifiably did not commit, has changed nothing,
+    -- so it is refunded like a conditional update, which did not apply
+    emContractKey' <- case emContractKey of
+      Left txErr -> do
+        mcommitted <- committedContractKey txErr
+        case mcommitted of
+          -- the accept did happen, so it is answered as one: the stake
+          -- stays with the contract it bought
+          Just contractKey -> return $! Just contractKey
+          Nothing -> do
+            refundTaker "the transaction failed"
+            throwE txErr
+      Right mContractKey -> return mContractKey
+
+    case emContractKey' of
+      Nothing -> do
+        refundTaker "the conditional update did not apply"
+        -- another accept, a cancel or the expiry sweep changed the offer
+        -- first: report which
+        mlatest <- ExceptT $ withDBTransaction "getOffer" $ get key
+        throwE $ case offerStatus <$> mlatest of
+          Just Open -> offerChanged -- another accept took a slot: try again
+          Just Filled -> offerFilled
+          Just Expired -> offerExpired
+          Just Cancelled -> offerNotOpen
+          Nothing -> offerNotFound
+      Just contractKey -> do
+        let contractEntity = Entity contractKey contractRow
+        -- sent to every connection, so without yourRole
+        lift $ publishLiveEvent $! broadcastWithBalances
+          (LiveMessageContractCreated
+            (contractInfoFromEntity Nothing (Just tip) contractEntity)
+          )
+          -- the maker's balance does not change on accept
+          [(takerUUIDV, takerBalance)]
+        lift $ publishLiveEvent $! broadcast
+          (LiveMessageOfferChanged (offerInfoFromEntity (Entity key acceptedVal)))
+        return contractEntity
+
+  -- both sides are told after the accept has landed and its events are
+  -- published, and outside the order lock: a notification is a call to
+  -- the account service, and holding the lock across two of them would
+  -- stop every other change of this service for as long as they take
   lift $ notifyAccepted key acceptedEntity
   lift $ notifyTradeLive key acceptedEntity
   return $! contractInfoFromEntity (Just "taker") (Just tip) acceptedEntity
@@ -251,7 +316,7 @@ notifyTradeLive offerKey (Entity contractKey contractVal) =
     contractKey
     TradeLive
     "Trade live"
-    ( Text.concat
+    ( T.concat
       [ "Accepted offer ", offerLabel offerKey
       , " — contract live, target block "
       , groupedNumber (fromNatural (contractTargetBlock contractVal))
@@ -279,7 +344,7 @@ notifyAccepted offerKey (Entity contractKey contractVal) =
     contractKey
     OfferAccepted
     "Your offer was accepted"
-    ( Text.concat
+    ( T.concat
       [ "Offer ", offerLabel offerKey
       , " matched — contract live, target block "
       , groupedNumber

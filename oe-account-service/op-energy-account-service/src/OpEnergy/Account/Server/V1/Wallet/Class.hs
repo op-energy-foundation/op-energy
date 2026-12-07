@@ -112,9 +112,6 @@ data SettledInvoice = SettledInvoice
   { settledInvoicePersonId :: PersonId
   , settledInvoicePaymentHash :: PaymentHash
   , settledInvoiceAmountSats :: Sats
-  , settledInvoiceWasPending :: Bool
-    -- ^ False when the invoice had already been settled, so the caller
-    -- credits the balance once and only once
   }
   deriving (Show, Generic)
 
@@ -156,6 +153,12 @@ data ObservedPayment
 -- | everything this service needs from a lightning wallet
 data WalletBackend = WalletBackend
   { walletKind :: WalletMode
+  , walletIdentity :: Text
+    -- ^ names the wallet the payments of this backend are made at, so a
+    -- payment can be told apart from one made at a wallet, which was in
+    -- use before this one. A wallet, which does not have a payment, and a
+    -- wallet, which never had it because it was somebody else's, answer
+    -- the same way, and only one of them means the payment never happened
   , walletCanSend :: Bool
     -- ^ whether this wallet can pay an invoice at all, so a client is told
     -- what it may offer rather than being left to find out from a refusal
@@ -182,20 +185,26 @@ data WalletBackend = WalletBackend
     -- that. So a 'Left' means the balance stands as it did, and the
     -- caller has nothing to give back
   , walletReadPayment
-      :: Maybe (PaymentHash -> IO (Either CallstackError ObservedPayment))
+      :: Maybe (Text -> IO (Either CallstackError ObservedPayment))
     -- ^ 'Just' for a wallet, which settles payments elsewhere: this service
     -- is not told when an invoice is paid, so it has to ask, and the
     -- scheduler does. 'Nothing' for a backend, which settles payments
     -- itself and so already knows -- there is nothing to ask it.
     --
-    -- The hash alone identifies the payment, as this service only ever
-    -- asks about payments it recorded
+    -- What is asked about is whatever names the payment best: the name
+    -- the wallet gave the attempt where there is one, and the payment
+    -- hash otherwise. A hash names an invoice rather than an attempt, so
+    -- more than one payment can carry it -- an invoice of this service,
+    -- which somebody else paid, and another account's attempt at the same
+    -- invoice both answer to it
   , walletSettleInvoice
       :: Maybe
          (PersonId -> PaymentHash -> IO (Either CallstackError SettledInvoice))
     -- ^ 'Just' only for the mock backend, which has no real payer: marking
-    -- an invoice paid is impossible against a real wallet, so the endpoint
-    -- offering it can not be served at all once this is 'Nothing'.
+    -- an invoice paid is impossible against a real wallet. The endpoint
+    -- offering it is served either way and refuses every call once this is
+    -- 'Nothing', as the route is wired at startup while the backend is
+    -- chosen from config.
     -- The 'PersonId' is the account, which asks: an invoice of any other
     -- account is not found, so no call can reach one
   }

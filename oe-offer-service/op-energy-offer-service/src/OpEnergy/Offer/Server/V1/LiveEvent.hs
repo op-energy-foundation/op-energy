@@ -9,8 +9,6 @@ module OpEnergy.Offer.Server.V1.LiveEvent
   , notificationFor
   ) where
 
-import           Data.Word (Word64)
-
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Data.OpEnergy.Account.API.V1.Sats (Sats(..))
@@ -28,7 +26,7 @@ data LiveEvent = LiveEvent
     -- nobody else, and a broadcast carrying nothing would still take a
     -- sequence number and so still look to every client like a message it
     -- might have missed
-  , liveEventBalances :: [(AccountAPI.UUID AccountAPI.Person, Word64)]
+  , liveEventBalances :: [(AccountAPI.UUID AccountAPI.Person, Sats)]
     -- ^ the balances this change has set: each is sent as
     -- 'LiveMessageMyBalance' to the connections authenticated as its account
   , liveEventNotifications
@@ -43,9 +41,9 @@ data LiveEvent = LiveEvent
 changedBalance
   :: AccountAPI.UUID AccountAPI.Person
   -> Either e Sats
-  -> [(AccountAPI.UUID AccountAPI.Person, Word64)]
+  -> [(AccountAPI.UUID AccountAPI.Person, Sats)]
 changedBalance person =
-  either (const []) (\(Sats balance) -> [(person, balance)])
+  either (const []) (\balance -> [(person, balance)])
 
 -- | an event, which every connection should hear and which changes no
 -- balance. Most events are this, so they say so rather than repeating two
@@ -67,7 +65,7 @@ broadcast message = LiveEvent (Just message) [] []
 -- >   (changedBalance person ecredited)
 broadcastWithBalances
   :: LiveMessage
-  -> [(AccountAPI.UUID AccountAPI.Person, Word64)]
+  -> [(AccountAPI.UUID AccountAPI.Person, Sats)]
   -> LiveEvent
 broadcastWithBalances message balances = LiveEvent (Just message) balances []
 

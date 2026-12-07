@@ -8,7 +8,6 @@ module Data.OpEnergy.Account.API.V2.BalanceAdjustRequest
   ) where
 
 import           Data.Swagger
-import           Data.Text                  (Text)
 import           Control.Lens
 import           GHC.Generics
 import           Data.Typeable              (Typeable)
@@ -29,6 +28,9 @@ import           Data.OpEnergy.Account.API.V2.FundsKind
 import           Data.OpEnergy.Account.API.V2.LedgerReason
                  ( LedgerReason
                  )
+import           Data.OpEnergy.Account.API.V2.LedgerReference
+                 ( LedgerReference
+                 )
 
 -- | body of the internal/balance/deduct and internal/balance/credit API
 -- calls -- see those routes for what each does with it
@@ -41,8 +43,9 @@ data BalanceAdjustRequest = BalanceAdjustRequest
     -- ^ why the balance changes, recorded in the account's ledger and shown
     -- in its wallet history. Optional, so a caller, which predates the
     -- ledger, keeps working: deduct then records a stake, credit a refund
-  , reference   :: Maybe Text
-    -- ^ what the change relates to, eg "offer:42" or "contract:17"
+  , reference   :: Maybe LedgerReference
+    -- ^ what the change relates to, eg "offer:42" or "contract:17". Its own
+    -- type checks it, so this request needs no deserialiser of its own
   , counterparty :: Maybe (UUID Person)
     -- ^ the account on the other side of what is being credited, where
     -- there was one. Recorded with the entry, so a payout can be counted

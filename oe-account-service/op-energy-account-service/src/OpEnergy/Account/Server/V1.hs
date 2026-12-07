@@ -17,13 +17,16 @@ module OpEnergy.Account.Server.V1
 
 import           Servant
 import           Control.Monad.IO.Class(MonadIO, liftIO)
+import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans.Reader (ask)
 import           Data.Time.Clock.POSIX (getPOSIXTime)
 
 import           Data.OpEnergy.Account.API.V1
 import           Data.OpEnergy.API.V1(GitHashResponse(..))
 import qualified OpEnergy.Account.Server.GitCommitHash as Server
-import           OpEnergy.Account.Server.V1.Class (AppT, State(..))
+import           OpEnergy.Account.Server.V1.Class
+                 ( AppT, State(..), runLogging, withDBTransaction
+                 )
 import           OpEnergy.Account.Server.V1.AccountService
 import           OpEnergy.Account.Server.V1.Config (Config(..))
 import           OpEnergy.Account.Server.V1.FreeSatsCheck
@@ -31,6 +34,9 @@ import           OpEnergy.Account.Server.V1.FreeSatsCheck
                  )
 import           OpEnergy.Account.Server.V1.WalletDeposits
                  ( creditWaitingDeposits
+                 )
+import           OpEnergy.Account.Server.V1.WalletInvoiceReservation
+                 ( dropStaleInvoiceSlotsTx
                  )
 import           OpEnergy.Account.Server.V1.WalletRateLimit
                  ( forgetFinishedWindows
@@ -62,11 +68,33 @@ schedulerIteration = do
   -- wallet once per payment and a wallet, which answers slowly, would
   -- otherwise hold up crediting the deposits, which are already settled
   forgetSpentPayAttempts
+  dropStaleInvoiceSlots
   creditWaitingDeposits
   -- reads every account, so it keeps its own interval and most ticks
   -- only read the time it last ran
   checkFreeSatsAddUp
   reconcilePendingPayments
+
+-- | deletes the slots, which were taken for an invoice, which was being
+-- made, and never given back. They have already stopped counting against
+-- the account by the time this runs, so this only keeps the table small
+dropStaleInvoiceSlots :: (MonadIO m, MonadMonitor m) => AppT m ()
+dropStaleInvoiceSlots = do
+  State{ config = config } <- ask
+  now <- liftIO getPOSIXTime
+  -- withDBTransaction, as this runs on the scheduler thread and the process
+  -- waits on any of its threads ending: an exception here would take the
+  -- API down with it rather than skipping a tick. It logs the one it
+  -- catches and answers Nothing
+  mdropped <- withDBTransaction ""
+    $ dropStaleInvoiceSlotsTx
+      (fromIntegral (configWalletInvoiceReservationTtlSecs config)) now
+  case mdropped of
+    Just () -> return ()
+    Nothing -> runLogging $ $(logError)
+      ( "dropStaleInvoiceSlots: could not delete the slots, which have "
+      <> "stopped counting"
+      )
 
 -- | drops the accounts, whose window of payment attempts is over, so what
 -- counts them holds the accounts, which are paying now, rather than every

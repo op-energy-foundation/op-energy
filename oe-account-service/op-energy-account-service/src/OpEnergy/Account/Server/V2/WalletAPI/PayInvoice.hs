@@ -22,19 +22,17 @@ module OpEnergy.Account.Server.V2.WalletAPI.PayInvoice
   ) where
 
 import           Control.Applicative ((<|>))
-import           Control.Monad (when)
+import           Control.Monad (forM_, when)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
-import           Data.Maybe (isJust)
 import           Data.Text (Text)
 import           Data.Text.Show (tshow)
 import           Data.Time.Clock.POSIX (getPOSIXTime)
 import           Data.Word (Word64)
 import           Database.Persist (Entity(..))
-import           Database.Persist.Postgresql (runSqlPersistMPool)
 
 import qualified Data.OpEnergy.Account.API.V1.Account as API
 import           Data.OpEnergy.Account.API.V1.Sats (Sats(..))
@@ -49,7 +47,7 @@ import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByAccountToken
                  )
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), profile, runLogging
+                 ( AppM, State(..), profile, runLogging, withDBTransaction
                  )
 import           OpEnergy.Account.Server.V1.Config
                  ( Config(..)
@@ -63,7 +61,7 @@ import           OpEnergy.Account.Server.V2.WalletAPI.WithdrawalLimits
                  )
 import           OpEnergy.Account.Server.V1.Wallet.Class
 import           OpEnergy.Account.Server.V1.WalletDeposits
-                 ( creditDepositOnce
+                 ( creditDepositOnceTx
                  )
 import           OpEnergy.Account.Server.V1.WalletRateLimit
                  ( takeWalletAttempt
@@ -71,7 +69,7 @@ import           OpEnergy.Account.Server.V1.WalletRateLimit
 import           OpEnergy.Error
                  ( eitherThrowJSON, runExceptPrefixT
                  , CallstackError, accountNotFound, describeError
-                 , eitherException, freeSatsNotWithdrawable
+                 , freeSatsNotWithdrawable
                  , insufficientBalance, unspecified
                  , walletAmountAboveMaximum, walletAmountBelowMinimum
                  , walletAmountRequired, walletInvoiceAlreadyPaid
@@ -101,7 +99,7 @@ payInvoice token (PayInvoiceRequest requestInvoice requestAmountSats) =
     in profile name $ runExceptPrefixT name $ do
   (Entity key person) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
-  State{ config = config, accountDBPool = pool, wallet = walletV
+  State{ config = config, wallet = walletV
        , walletAttempts = attemptsV } <- lift ask
   -- an account, which can not cover the smallest amount this wallet takes,
   -- can not pay any invoice. It is refused before the wallet is asked to
@@ -196,8 +194,15 @@ payInvoice token (PayInvoiceRequest requestInvoice requestAmountSats) =
   -- account was entitled to send them at this moment, and the limits are
   -- read again for anything beyond them, so what a retry can release stays
   -- bounded by the same cap and the same hold
-  ExceptT $ liftIO $ flip runSqlPersistMPool pool
-    $ releaseForWithdrawalTx config key spend Nothing now
+  --
+  -- Through withDBTransaction, as the rest of this service's reads and
+  -- writes are: it names the transaction for the profile and turns a pool
+  -- failure into Nothing rather than an exception out of the handler
+  ereleased <- exceptTMaybeT
+    (unspecified "the transaction, which releases the winnings, failed")
+    $ withDBTransaction "releaseForWithdrawal"
+      $ releaseForWithdrawalTx config key spend Nothing now
+  either throwE return ereleased
   -- the balance is the backend's to move: it takes the amount and the
   -- reserve in the transaction, which records the payment, and gives back
   -- what the payment did not use in the transaction, which finishes it.
@@ -214,9 +219,11 @@ payInvoice token (PayInvoiceRequest requestInvoice requestAmountSats) =
   -- paying agree, and the interface lets a backend report its own: a
   -- difference is sats, which appeared or went with no ledger entry
   -- for them, so it is written down rather than passing unnoticed. It
-  -- is not refused, as the payment has already happened by now. The
-  -- mock always reports the amount it was asked for, so this is silent
-  -- until a backend with a node does otherwise
+  -- is not refused, as the payment has already happened by now.
+  --
+  -- Both backends shipped today report the amount they were given, so
+  -- this can not fire for either of them: it is kept for the backend,
+  -- which reports its own, as that is the one, which can disagree
   when (paidInvoiceAmountSats paid /= amount)
     $ lift $ runLogging $ $(logError)
       ( "payInvoice: debited " <> tshow (unSats amount)
@@ -230,14 +237,17 @@ payInvoice token (PayInvoiceRequest requestInvoice requestAmountSats) =
   -- to one: the scheduler credits every settled payment whose
   -- creditedAt is unset, so a credit written beside the claim is made
   -- again by the next tick
-  when (isJust (paidInvoiceRecipientPersonId paid)) $ do
-    -- guarded: the payment has already happened, so a pool failure here
-    -- must be written down rather than thrown, which would answer the
-    -- payer with a bare 500 and name nothing. creditWaitingDeposits
-    -- credits it on the next tick either way
-    ecredited <- fmap (either (Left . unspecified) id) $ liftIO
-      $ eitherException $ flip runSqlPersistMPool pool
-      $ creditDepositOnce (paidInvoicePaymentHash paid) now
+  forM_ (paidInvoiceRecipientPersonId paid) $ \recipientKey-> do
+    -- withDBTransaction: the payment has already happened, so a pool
+    -- failure here must be written down rather than thrown, which would
+    -- answer the payer with a bare 500 and name nothing.
+    -- creditWaitingDeposits credits it on the next tick either way
+    mcredited <- lift $ withDBTransaction ""
+      $ creditDepositOnceTx recipientKey (paidInvoicePaymentHash paid) now
+    let ecredited = maybe
+          (Left (unspecified "the transaction, which credits it, failed"))
+          id
+          mcredited
     logUnreconciled
       ( "paid " <> tshow (unSats (paidInvoiceAmountSats paid))
       <> " sats, but crediting the receiving account failed"

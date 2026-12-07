@@ -3,7 +3,7 @@
  - Marking an invoice settled and crediting the balance for it are separate
  - transactions, and more than one path can arrive at the same settled
  - payment: the settle handler, a retry of it, and -- once the wallet is
- - asked what it has settled -- the scheduler. 'creditDepositOnce' is what
+ - asked what it has settled -- the scheduler. 'creditDepositOnceTx' is what
  - makes the credit happen once between them: it claims the payment by
  - writing its creditedAt, and only the claim, which wins, moves the
  - balance.
@@ -15,9 +15,8 @@
 {-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE TemplateHaskell            #-}
 module OpEnergy.Account.Server.V1.WalletDeposits
-  ( creditDepositOnce
+  ( creditDepositOnceTx
   , creditWaitingDeposits
-  , maxDepositsPerTick
   ) where
 
 import           Control.Monad.IO.Class (MonadIO, liftIO)
@@ -25,11 +24,10 @@ import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (runExceptT, throwE)
 import           Control.Monad.Trans.Reader (ReaderT, ask)
-import           Data.Time.Clock.POSIX (getPOSIXTime)
-import           Database.Persist.Postgresql (runSqlPersistMPool)
-import           Prometheus (MonadMonitor)
 import           Data.Int (Int64)
-import           Data.Time.Clock.POSIX (POSIXTime)
+import           Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
+import           Prometheus (MonadMonitor)
+
 import           Database.Persist
 import           Database.Persist.Sql
                  ( SqlBackend, transactionUndo, updateWhereCount
@@ -50,8 +48,9 @@ import           Data.OpEnergy.Account.API.V2.FundsKind
                  ( FundsKind(..)
                  )
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppT, State(..), profile, runLogging
+                 ( AppT, State(..), profile, runLogging, withDBTransaction
                  )
+import           OpEnergy.Account.Server.V1.Config (Config(..))
 import           OpEnergy.Account.Server.V1.Notification
                  ( Notification(..)
                  )
@@ -62,7 +61,7 @@ import           OpEnergy.Account.Server.V1.LedgerEntry
                  )
 import           OpEnergy.Account.Server.V1.WalletPayment
 import           OpEnergy.Error
-                 ( CallstackError, describeError, eitherException
+                 ( CallstackError, describeError
                  )
 
 -- | credits the account of an incoming payment, unless it has been credited
@@ -76,20 +75,28 @@ import           OpEnergy.Error
 --
 -- Example:
 --
--- > creditDepositOnce paymentHash now
-creditDepositOnce
+-- > creditDepositOnceTx personKey paymentHash now
+creditDepositOnceTx
   :: MonadIO m
-  => PaymentHash
+  => PersonId
+     -- ^ the account the payment was made to. A hash alone does not name
+     -- one row: the hash is unique per account and direction, so two
+     -- accounts may each hold a row of the same hash, and crediting by
+     -- hash alone could claim the other account's
+  -> PaymentHash
   -> POSIXTime
   -> ReaderT SqlBackend m (Either CallstackError (Maybe Sats))
-creditDepositOnce paymentHashV now = runExceptT $ do
+creditDepositOnceTx personKey paymentHash now = runExceptT $ do
   -- the row is read before it is claimed and the claim names its id, so
   -- what is credited is the row, which was claimed. Deriving it again
   -- from the hash afterwards would not: a payment, which is credited,
   -- records the second it happened in, so a second read can not tell two
   -- of them apart
   mwaiting <- lift $ selectFirst
-    [ WalletPaymentPaymentHash ==. paymentHashV
+    [ WalletPaymentPaymentHash ==. paymentHash
+    -- with the account, so this names the one row, which
+    -- UniqueWalletPaymentHashPersonDirection makes unique
+    , WalletPaymentPersonId ==. personKey
     , WalletPaymentDirection ==. Incoming
     -- only a payment, which has been paid: the status is what says the
     -- sats arrived, and crediting one, which has not, invents them
@@ -118,7 +125,7 @@ creditDepositOnce paymentHashV now = runExceptT $ do
             (walletPaymentAmountSats payment)
             RealSats
             Deposit
-            (Just (ledgerReference "payment" (unPaymentHash paymentHashV)))
+            (Just (ledgerReference "payment" (unPaymentHash paymentHash)))
             Nothing
             now
           case ebalance of
@@ -141,11 +148,6 @@ creditDepositOnce paymentHashV now = runExceptT $ do
                 now
               return $! Just balance
 
--- | how many waiting deposits one tick credits, so the work a tick does is
--- bounded whatever has accumulated
-maxDepositsPerTick :: Int
-maxDepositsPerTick = 100
-
 -- | credits the incoming payments, which are settled and not yet credited.
 -- Run from the scheduler.
 --
@@ -166,41 +168,70 @@ creditWaitingDeposits :: (MonadIO m, MonadMonitor m) => AppT m ()
 creditWaitingDeposits =
     let name = "V1.creditWaitingDeposits"
     in profile name $ do
-  State{ accountDBPool = pool } <- ask
-  -- guarded, as this runs on the scheduler thread and the process waits on
-  -- any of its threads ending: an exception here would take the API down
-  -- with it rather than skipping a tick
-  ewaiting <- liftIO $ eitherException $ flip runSqlPersistMPool pool
+  State{ config = config } <- ask
+  -- withDBTransaction, as this runs on the scheduler thread and the process
+  -- waits on any of its threads ending: an exception here would take the
+  -- API down with it rather than skipping a tick. It logs the one it
+  -- catches and answers Nothing, so a tick, which could not read, skips
+  mwaiting <- withDBTransaction ""
     $ selectList
       [ WalletPaymentDirection ==. Incoming
       , WalletPaymentStatus ==. Settled
       , WalletPaymentCreditedAt ==. Nothing
       ]
-      [ Asc WalletPaymentId, LimitTo maxDepositsPerTick ]
-  case ewaiting of
-    Left err -> runLogging $ $(logError)
-      ( "creditWaitingDeposits: could not read the payments waiting to be "
-      <> "credited: " <> err
-      )
-    Right waiting -> mapM_ creditOne waiting
+      [ Asc WalletPaymentUpdatedAt
+      , LimitTo (configWalletMaxDepositsPerTick config)
+      ]
+  case mwaiting of
+    Nothing -> return ()
+    Just waiting -> mapM_ creditOne waiting
   where
-    creditOne (Entity _ payment) = do
-      State{ accountDBPool = pool } <- ask
+    creditOne (Entity key payment) = do
       now <- liftIO getPOSIXTime
-      -- guarded per payment, so one, which cannot be credited, is skipped
-      -- and the rest of the tick still runs
-      ecredited <- liftIO $ eitherException $ flip runSqlPersistMPool pool
-        $ creditDepositOnce (walletPaymentPaymentHash payment) now
-      case ecredited of
-        -- Nothing means somebody else claimed it first, which is not news
-        Right (Right _) -> return ()
-        Right (Left err) -> runLogging $ $(logError)
-          ( "creditWaitingDeposits: a settled payment could not be "
-          <> "credited, needs manual reconciliation: " <> describeError err
-          )
-        Left err -> runLogging $ $(logError)
-          ( "creditWaitingDeposits: crediting a settled payment failed, "
-          <> "needs manual reconciliation: " <> err
+      -- one transaction per payment, so one, which cannot be credited, is
+      -- skipped and the rest of the tick still runs
+      mcredited <- withDBTransaction ""
+        $ creditDepositOnceTx (walletPaymentPersonId payment)
+            (walletPaymentPaymentHash payment) now
+      case mcredited of
+        -- the inner Nothing means somebody else claimed it first, which is
+        -- not news
+        Just (Right _) -> return ()
+        Just (Left err) -> do
+          runLogging $ $(logError)
+            ( "creditWaitingDeposits: a settled payment could not be "
+            <> "credited, needs manual reconciliation: " <> describeError err
+            )
+          sendToBack key now
+        -- the transaction itself failed, which withDBTransaction has
+        -- logged: the payment still needs a hand
+        Nothing -> do
+          runLogging $ $(logError)
+            ( "creditWaitingDeposits: crediting a settled payment failed, "
+            <> "needs manual reconciliation"
+            )
+          sendToBack key now
+    -- a payment, which could not be credited, keeps its place in the
+    -- queue: its transaction was undone, so it is still settled and still
+    -- uncredited, and every tick reads the same oldest rows. Enough of
+    -- them, which need a hand, and no deposit behind them is ever tried.
+    -- Noting when it was last tried moves it behind the ones, which have
+    -- not been. A note, which itself fails, only leaves it where it was
+    sendToBack
+      :: (MonadIO m, MonadMonitor m)
+      => Key WalletPayment
+      -> POSIXTime
+      -> AppT m ()
+    sendToBack key now = do
+      mnoted <- withDBTransaction ""
+        $ update key [ WalletPaymentUpdatedAt =. now ]
+      case mnoted of
+        Just () -> return ()
+        -- withDBTransaction has logged what went wrong; a note, which
+        -- failed, only leaves the payment where it was
+        Nothing -> runLogging $ $(logError)
+          ( "creditWaitingDeposits: could not note when the payment was "
+          <> "last tried"
           )
 
 

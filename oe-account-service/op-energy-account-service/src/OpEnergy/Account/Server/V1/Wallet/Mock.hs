@@ -12,6 +12,7 @@
 {-# LANGUAGE ScopedTypeVariables        #-}
 module OpEnergy.Account.Server.V1.Wallet.Mock
   ( mockWalletBackend
+  , invoiceIsPayable
   ) where
 
 import qualified Crypto.Hash.SHA256 as SHA256
@@ -19,7 +20,9 @@ import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import           Data.Int (Int64)
+import           Data.Maybe (isJust)
 import           Data.Pool (Pool)
+import           Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TE
 import           Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
@@ -62,6 +65,10 @@ import           OpEnergy.Error
 mockWalletBackend :: Pool SqlBackend -> WalletBackend
 mockWalletBackend pool = WalletBackend
   { walletKind = WalletModeMock
+  -- one name for every mock wallet: they are all the same database, and a
+  -- payment made here is recognisable as not having been made at a real
+  -- one if the deployment is later pointed at a lightning node
+  , walletIdentity = mockWalletIdentity
   -- this backend issues and pays invoices in its own database, so it can
   -- do both; no sats move over lightning either way
   , walletCanSend = True
@@ -107,6 +114,9 @@ createInvoice pool params = do
     , walletPaymentNote = createInvoiceNote params
     , walletPaymentExpiresAt = Just expiresAt
     , walletPaymentCreditedAt = Nothing
+    , walletPaymentMadeAtWallet = Just mockWalletIdentity
+    , walletPaymentUnknownSince = Nothing
+    , walletPaymentCheckingId = Nothing
     , walletPaymentCreatedAt = now
     , walletPaymentUpdatedAt = now
     }
@@ -119,6 +129,24 @@ createInvoice pool params = do
       , createdInvoiceExpiresAt = expiresAt
       }
 
+-- | the name this backend records against the payments it makes
+mockWalletIdentity :: Text
+mockWalletIdentity = "mock"
+
+-- | whether an invoice can still be paid: it is waiting for a payment, and
+-- its expiry, if it was given one, has not passed.
+--
+-- An expiry was recorded for every invoice this backend issued and then
+-- never read, so an invoice stayed payable for good -- which the wallet it
+-- stands in for would not do, and which is what the paths here are written
+-- against. Expiry is counted the way the reconciler counts it: an invoice
+-- is gone once its expiry is behind the clock, so one expiring exactly now
+-- is still payable. An invoice without an expiry is payable while it waits
+invoiceIsPayable :: POSIXTime -> WalletPayment -> Bool
+invoiceIsPayable now payment =
+  walletPaymentStatus payment == Pending
+    && maybe True (>= now) (walletPaymentExpiresAt payment)
+
 -- | an invoice this service issued is known by its own row; anything else
 -- can not be read without a node
 resolveInvoice
@@ -127,6 +155,7 @@ resolveInvoice
   -> Bolt11Invoice
   -> IO (Either CallstackError (Maybe ResolvedInvoice))
 resolveInvoice pool asker invoiceV = do
+  now <- getPOSIXTime
   (mours, mpaidByAsker) <- flip runSqlPersistMPool pool $ do
     ours <- selectFirst
       [ WalletPaymentInvoice ==. invoiceV
@@ -142,7 +171,7 @@ resolveInvoice pool asker invoiceV = do
       ]
       []
     return (ours, paidByAsker)
-  let paidByAsker = maybe False (const True) mpaidByAsker
+  let paidByAsker = isJust mpaidByAsker
   return $! Right $! case mours of
     Nothing
       -- not an invoice of this service, but this account has paid it, which
@@ -157,26 +186,29 @@ resolveInvoice pool asker invoiceV = do
     Just (Entity _ payment) -> Just $! ResolvedInvoice
       { resolvedInvoiceAmountSats = walletPaymentAmountSats payment
       , resolvedInvoicePersonId = Just (walletPaymentPersonId payment)
-      , resolvedInvoicePayable = walletPaymentStatus payment == Pending
+      , resolvedInvoicePayable = invoiceIsPayable now payment
       , resolvedInvoicePaidByAsker = paidByAsker
       }
 
 -- | pays an invoice: one this service issued for another account becomes a
 -- transfer inside the service, anything else is recorded as having left.
--- The caller moves the balances; this only records the payment
+-- The balance is this backend's to move: it takes the amount in the
+-- transaction, which records the payment, so a 'Left' leaves the balance
+-- as it was and the caller has nothing to give back
 payInvoice
   :: Pool SqlBackend
   -> PayInvoiceParams
   -> IO (Either CallstackError PaidInvoice)
 payInvoice pool params =
   -- every way this can fail is reported as an error value, including one,
-  -- which would otherwise leave as an exception. The caller has already
-  -- taken the balance by the time it calls this, and it gives it back on a
-  -- Left: an exception instead skips that, so the balance is gone, no
-  -- payment was recorded and nothing is written down. This backend can say
-  -- so honestly, as a payment of its own, which did not reach its database,
-  -- did not happen -- a backend with a node can not assume that and brings
-  -- its own answer.
+  -- which would otherwise leave as an exception. The balance moves in the
+  -- same transaction as the payment it belongs to, so a failure takes the
+  -- two back together and a Left means the balance stands as it did, with
+  -- nothing for the caller to give back. An exception instead leaves the
+  -- caller with no answer at all. This backend can answer honestly, as a
+  -- payment of its own, which did not reach its database, did not happen
+  -- -- a backend with a node can not assume that and brings its own
+  -- answer.
   --
   -- The exception's own text is deliberately not carried into the error: it
   -- is a SqlError naming tables and constraints, and the caller is answered
@@ -205,7 +237,7 @@ payInvoiceOrThrow pool params = do
     Just (Entity key payment)
       | walletPaymentPersonId payment == payer ->
           return $! Left walletSelfPaymentNotAllowed
-      | walletPaymentStatus payment /= Pending ->
+      | not (invoiceIsPayable now payment) ->
           return $! Left walletInvoiceNotFound
       | otherwise -> do
           let amount = walletPaymentAmountSats payment
@@ -244,7 +276,10 @@ payInvoiceOrThrow pool params = do
                       , walletPaymentNote = walletPaymentNote payment
                       , walletPaymentExpiresAt = Nothing
                       , walletPaymentCreditedAt = Nothing
+                      , walletPaymentMadeAtWallet = Just mockWalletIdentity
+                      , walletPaymentUnknownSince = Nothing
                       , walletPaymentCreatedAt = now
+                      , walletPaymentCheckingId = Nothing
                       , walletPaymentUpdatedAt = now
                       }
                     return $! Right $! PaidInvoice
@@ -304,7 +339,10 @@ payInvoiceOrThrow pool params = do
                   , walletPaymentNote = Nothing
                   , walletPaymentExpiresAt = Nothing
                   , walletPaymentCreditedAt = Nothing
+                  , walletPaymentMadeAtWallet = Just mockWalletIdentity
+                  , walletPaymentUnknownSince = Nothing
                   , walletPaymentCreatedAt = now
+                  , walletPaymentCheckingId = Nothing
                   , walletPaymentUpdatedAt = now
                   }
                 case minserted of
@@ -348,23 +386,47 @@ settleInvoice pool personKey paymentHashV = do
       []
   case mpayment of
     Nothing -> return $! Left walletInvoiceNotFound
-    Just (Entity key payment)
-      | walletPaymentDirection payment /= Incoming ->
-          return $! Left walletInvoiceNotFound
-      | otherwise -> do
-          now <- getPOSIXTime
-          settled <- flip runSqlPersistMPool pool $ updateWhereCount
-            [ WalletPaymentId ==. key
-            , WalletPaymentPersonId ==. personKey
-            , WalletPaymentStatus ==. Pending
-            ]
-            [ WalletPaymentStatus =. Settled, WalletPaymentUpdatedAt =. now ]
-          return $! Right $! SettledInvoice
+    Just (Entity key payment) -> do
+      now <- getPOSIXTime
+      let settled = SettledInvoice
             { settledInvoicePersonId = walletPaymentPersonId payment
             , settledInvoicePaymentHash = paymentHashV
             , settledInvoiceAmountSats = walletPaymentAmountSats payment
-            , settledInvoiceWasPending = settled == (1 :: Int64)
             }
+      if maybe False (/= mockWalletIdentity)
+           (walletPaymentMadeAtWallet payment)
+        -- the row was written by another wallet, which settles elsewhere,
+        -- so this one must not settle it: the mock takes any pending
+        -- invoice of the caller, and an invoice a real wallet issued
+        -- would be credited here without a payment ever arriving, then
+        -- withdrawn through that wallet as real sats. Only reachable
+        -- where two instances share a database, which the config of one
+        -- host cannot see. The mock's own invoices carry this identity
+        -- too, so it is the wallet named, not merely that one is named,
+        -- which decides
+        then return $! Left walletInvoiceNotFound
+        else if walletPaymentStatus payment == Settled
+        -- whether this call was the one, which settled the invoice, is not
+        -- reported: the caller credits from creditedAt, so a settle, whose
+        -- credit was lost after it, still credits when it is retried
+        then return $! Right $! settled
+        else if not (invoiceIsPayable now payment)
+          -- the wallet this stands in for would no longer take a payment
+          -- for an invoice, whose expiry has passed, so neither does this.
+          -- Answering with the invoice settled would say sats arrived,
+          -- while the row stays Pending and nothing is ever credited for
+          -- it, so the caller is told it failed
+          then return $! Left walletInvoiceNotFound
+          else do
+            _ <- flip runSqlPersistMPool pool $ updateWhereCount
+              [ WalletPaymentId ==. key
+              , WalletPaymentPersonId ==. personKey
+              , WalletPaymentStatus ==. Pending
+              ]
+              [ WalletPaymentStatus =. Settled
+              , WalletPaymentUpdatedAt =. now
+              ]
+            return $! Right $! settled
 
 -- | eight bytes from the system's own random source.
 --
@@ -381,7 +443,12 @@ secureEntropy = IO.withBinaryFile "/dev/urandom" IO.ReadMode $ \handle -> do
   return $! BS.foldl' (\acc byte -> acc * 256 + fromIntegral byte) 0 bytes
 
 -- | payment hash of a mock payment: the hash of what the payment is, so two
--- payments never share one
+-- payments never share one.
+--
+-- The hash is this service's own, hex of a SHA-256 digest, so the shape the
+-- check asks for is the shape it is built in and the 'Left' is unreachable.
+-- It is this caller, which decides that an unreachable one is a bug here
+-- rather than something to report
 mockPaymentHash :: PersonId -> Sats -> POSIXTime -> Word64 -> PaymentHash
 mockPaymentHash personKey (Sats amount) now entropy =
   either (error . Text.unpack) id $ everifyPaymentHash $ TE.decodeUtf8
@@ -390,7 +457,11 @@ mockPaymentHash personKey (Sats amount) now entropy =
       <> ":" <> show (realToFrac now :: Double) <> ":" <> show entropy
 
 -- | invoice of a mock payment. It is marked as belonging to this service, so
--- nobody mistakes it for an invoice a node would pay
+-- nobody mistakes it for an invoice a node would pay.
+--
+-- As with 'mockPaymentHash' the 'Left' is unreachable: the string is built
+-- from a payment hash, which has already been checked, behind a prefix of
+-- this service's own
 mockInvoice :: PaymentHash -> Bolt11Invoice
 mockInvoice (PaymentHash hashText) =
   either (error . Text.unpack) id $ everifyBolt11Invoice

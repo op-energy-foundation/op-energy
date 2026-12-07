@@ -14,6 +14,10 @@ module OpEnergy.Error
   , potDoesNotCoverFee
 
   , accountServiceUnavailable
+  , accountServiceRefused
+  , isAccountServiceRefused
+  , accountUnknown
+  , isAccountUnknown
   , blockspanRequestFailed
   , chainTipUnknown
   , telegramRequestFailed
@@ -28,10 +32,12 @@ module OpEnergy.Error
   , offerExpired
   , offerChanged
   , cannotAcceptOwnOffer
-  , tooManyFreeSatsContractsWithSameAccount
+  , catchBadRequest
   , notAModerator
   , telegramMessageNotDeletable
+  , telegramMessageNotMirrored
   , telegramNotConfigured
+  , tooManyFreeSatsContractsWithSameAccount
   ) where
 
 import           Data.Text(Text)
@@ -59,9 +65,10 @@ data BadRequestError
   | OfferExpired
   | OfferChanged
   | CannotAcceptOwnOffer
-  | TooManyFreeSatsContractsWithSameAccount
   | NotAModerator
   | TelegramMessageNotDeletable
+  | TelegramMessageNotMirrored
+  | TooManyFreeSatsContractsWithSameAccount
 instance Show BadRequestError where
   show AuthenticationFailure = "authentication failure"
   show (InvalidRequest reason) = Text.unpack reason
@@ -73,13 +80,16 @@ instance Show BadRequestError where
   show OfferExpired = "offer has expired at the current chain tip"
   show OfferChanged = "offer has changed meanwhile, try again"
   show CannotAcceptOwnOffer = "cannot accept your own offer"
-  show TooManyFreeSatsContractsWithSameAccount =
-    "these two accounts have already shared as many contracts as free\
-    \ sats may be staked between them for now"
   show NotAModerator = "this account is not a moderator"
   show TelegramMessageNotDeletable =
     "telegram will not delete this message any more, which is why it is\
     \ still shown here: it has to be removed in telegram itself"
+  show TelegramMessageNotMirrored =
+    "this chat is not showing that message, so there is nothing here to\
+    \ remove"
+  show TooManyFreeSatsContractsWithSameAccount =
+    "these two accounts have already shared as many contracts as free\
+    \ sats may be staked between them for now"
 
 data InternalError
   = Unspecified Text
@@ -97,6 +107,17 @@ data Error
   = BadRequest BadRequestError
   | Internal InternalError
   | AccountServiceUnavailable Text
+    -- ^ the account service could not be reached, so it is not known
+    -- whether it has carried out the request
+  | AccountServiceRefused Text
+    -- ^ the account service has answered the request with an error, so it
+    -- has not carried it out. The same request may be carried out later:
+    -- what it was refused for, a secret this service holds wrongly, is
+    -- put right where the services are configured and not here
+  | AccountUnknown Text
+    -- ^ the account service does not have the account the request names,
+    -- so it has carried nothing out and no later attempt of the same
+    -- request can succeed either
   | BlockspanRequestFailed Text
   | TelegramRequestFailed Text
     -- ^ described by its status alone, never by the request: the bot's
@@ -118,6 +139,35 @@ potDoesNotCoverFee potSats feeSats = CallstackError "" $! Internal $! PotDoesNot
 
 accountServiceUnavailable :: Text -> CallstackError
 accountServiceUnavailable = CallstackError "" . AccountServiceUnavailable
+accountServiceRefused :: Text -> CallstackError
+accountServiceRefused = CallstackError "" . AccountServiceRefused
+accountUnknown :: Text -> CallstackError
+accountUnknown = CallstackError "" . AccountUnknown
+
+-- | 'True' for the error of a request, which the account service itself has
+-- answered with an error: it has carried nothing out, so its caller may
+-- repeat the request. Any other error, a lost connection above all, leaves
+-- the outcome of the request unknown, so repeating it could carry it out a
+-- second time.
+--
+-- Example: the settlement sweep takes a settlement back and settles the
+-- contract again on a later tick when its payout was refused, while a
+-- payout of an unknown outcome is logged for reconciliation instead.
+isAccountServiceRefused :: CallstackError -> Bool
+isAccountServiceRefused (CallstackError _ (AccountServiceRefused _)) = True
+isAccountServiceRefused _ = False
+
+-- | 'True' for the error of a request naming an account, which the account
+-- service does not have. Nothing was carried out and nothing will be: a
+-- caller, which repeats a refused request on a later tick, has to stop
+-- for this one rather than repeat it for good.
+--
+-- Example: the settlement sweep leaves a contract settled, with its winner
+-- unpaid, when the winner's account is unknown, rather than taking the
+-- settlement back for every later tick to try the same payout again.
+isAccountUnknown :: CallstackError -> Bool
+isAccountUnknown (CallstackError _ (AccountUnknown _)) = True
+isAccountUnknown _ = False
 blockspanRequestFailed :: Text -> CallstackError
 blockspanRequestFailed = CallstackError "" . BlockspanRequestFailed
 -- | the reason has to describe the failure without describing the request,
@@ -143,6 +193,9 @@ notAModerator :: CallstackError
 notAModerator = CallstackError "" $! BadRequest NotAModerator
 telegramMessageNotDeletable :: CallstackError
 telegramMessageNotDeletable = CallstackError "" $! BadRequest TelegramMessageNotDeletable
+telegramMessageNotMirrored :: CallstackError
+telegramMessageNotMirrored =
+  CallstackError "" $! BadRequest TelegramMessageNotMirrored
 offerNotOpen :: CallstackError
 offerNotOpen = CallstackError "" $! BadRequest OfferNotOpen
 offerFilled :: CallstackError
@@ -179,6 +232,8 @@ errorToServerError (BadRequest TooManyFreeSatsContractsWithSameAccount) =
 errorToServerError (BadRequest specificError) = (err400, tshow specificError)
 errorToServerError (Internal specificError) = (err500, tshow specificError)
 errorToServerError (AccountServiceUnavailable reason) = (err502, "account service unavailable: " <> reason)
+errorToServerError (AccountServiceRefused reason) = (err502, "account service refused the request: " <> reason)
+errorToServerError (AccountUnknown reason) = (err502, "account service does not have the account: " <> reason)
 errorToServerError (BlockspanRequestFailed reason) = (err502, "blockspan request failed: " <> reason)
 errorToServerError (TelegramRequestFailed reason) = (err502, "telegram request failed: " <> reason)
 errorToServerError TelegramNotConfigured =
@@ -236,3 +291,22 @@ runExceptPrefixT prefix payload = do
     )
     Right
     eret
+
+-- | runs @payload@. If @payload@ throws BadRequest error, will catch it and
+-- will return such error as a value (ie,
+-- `Right (Left (CallstackError callstack (BadRequest ...)))`
+-- any other error returned as error `(Left ...)`
+-- the success value will be returned as `Right (Right successValue))`
+catchBadRequest
+  :: Monad m
+  => m (Either CallstackError r)
+  -> m (Either CallstackError (Either CallstackError r))
+catchBadRequest payload = do
+  eresult <- payload
+  case eresult of
+    Left (CallstackError _callstack (BadRequest _specificError )) ->
+      returnExceptionAsValue eresult
+      where
+        returnExceptionAsValue = return . Right
+    Left nonCatchableError -> return (Left nonCatchableError)
+    Right _successValue -> return (Right (Right _successValue))

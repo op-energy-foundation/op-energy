@@ -25,6 +25,9 @@ import           Database.Persist.Postgresql
 import           Data.OpEnergy.Account.API.V2.LedgerReason
                  ( LedgerReason(..)
                  )
+import           Data.OpEnergy.Account.API.V2.LedgerReference
+                 ( LedgerReference(..)
+                 )
 import           Data.OpEnergy.Account.API.V2.BalanceAdjustRequest
                  ( BalanceAdjustRequest(..)
                  )
@@ -162,7 +165,8 @@ creditBalance secret request =
           else stakeKind
         profitPart = amount - stakePart
         credit part kind = ExceptT
-          $ adjustBalanceTx key Credit part kind reasonV (reference request)
+          $ adjustBalanceTx key Credit part kind reasonV
+            (fmap unLedgerReference (reference request))
             (fmap modelApiUUIDPerson (counterparty request))
             (utcTimeToPOSIXSeconds nowUTC)
     if stakePart > Sats 0 && profitPart > Sats 0

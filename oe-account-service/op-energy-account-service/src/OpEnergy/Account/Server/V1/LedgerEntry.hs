@@ -31,7 +31,6 @@ import           Control.Monad.Trans.Except (runExceptT, throwE)
 import           Control.Monad.Trans.Reader (ReaderT)
 import           Data.Int (Int64)
 import           Data.Text (Text)
-import qualified Data.Text as Text
 import           Data.Time.Clock.POSIX (POSIXTime)
 import           GHC.Generics
 
@@ -59,7 +58,7 @@ import           Data.OpEnergy.Account.API.V2.LedgerReason
 import           OpEnergy.Account.Server.V1.Person
 import           OpEnergy.Error
                  ( CallstackError, accountNotFound, insufficientBalance
-                 , ledgerReasonMismatch
+                 , ledgerAmountOutOfRange, ledgerReasonMismatch
                  )
 import           OpEnergy.ExceptMaybe (exceptTMaybeT)
 
@@ -96,9 +95,8 @@ LedgerEntry
   deriving Eq Show Generic
 |]
 
--- PersistField instances of the API enums live in the service layer, as API
--- types should carry no Persist instances -- same convention as Sats and
--- HashedPassword in OpEnergy.Account.Server.V1.Person
+-- Persist instances of the API enums, as V1.Person has for Sats and
+-- HashedPassword
 instance PersistField LedgerReason where
   toPersistValue = toPersistValue . ledgerReasonToText
   fromPersistValue v = fromPersistValue v >>= ledgerReasonFromText
@@ -200,6 +198,15 @@ adjustBalanceTx key direction amountSats funds reason reference
     mcounterparty now =
     runExceptT $ do
   unless (reasonDescribes direction reason) $ throwE ledgerReasonMismatch
+  -- Sats counts up to 2^64-1, while the column holding it is an Int64, so
+  -- an amount above that is written as a negative number: a debit of one
+  -- passes the guard, which is meant to refuse it -- every balance is at
+  -- least a negative amount -- and then adds to the balance instead of
+  -- taking from it, while the entry explaining it records the wrapped
+  -- figure. Refused here, before either the balance or the entry is
+  -- written
+  unless (toInteger (unSats amountSats) <= toInteger (maxBound :: Int64))
+    $ throwE ledgerAmountOutOfRange
   changed <- lift $ case (direction, funds) of
     -- Persistent's filters compare a column with a value and never with
     -- another column, so the guard, which keeps free sats out of a
@@ -228,26 +235,47 @@ adjustBalanceTx key direction amountSats funds reason reference
       [ toPersistValue amountSats, toPersistValue amountSats
       , toPersistValue now, toPersistValue key, toPersistValue amountSats
       ]
+    -- the balance is held as an Int64 too, so a credit, which carries the
+    -- sum past it, reaches the column as a number it cannot hold and the
+    -- database answers with an exception rather than the error this
+    -- returns. Bounded in the statement, beside the balance it adds to, so
+    -- the room is measured against the figure the row has when it is
+    -- written rather than one read a moment earlier
     (Credit, RealSats) -> updateWhereCount
-      [ PersonId ==. key ]
+      [ PersonId ==. key
+      , PersonBalance <=. Sats (fromIntegral (maxBound :: Int64)
+                                - unSats amountSats)
+      ]
       [ PersonBalance +=. amountSats
       , PersonLastUpdated =. now
       ]
     (Credit, FreeSats) -> updateWhereCount
-      [ PersonId ==. key ]
+      [ PersonId ==. key
+      , PersonBalance <=. Sats (fromIntegral (maxBound :: Int64)
+                                - unSats amountSats)
+      ]
       [ PersonBalance +=. amountSats
       , PersonFreeSats +=. amountSats
       , PersonLastUpdated =. now
       ]
     (Credit, GiftWonSats) -> updateWhereCount
-      [ PersonId ==. key ]
+      [ PersonId ==. key
+      , PersonBalance <=. Sats (fromIntegral (maxBound :: Int64)
+                                - unSats amountSats)
+      ]
       [ PersonBalance +=. amountSats
       , PersonGiftWonSats +=. amountSats
       , PersonLastUpdated =. now
       ]
-  when (changed /= (1 :: Int64)) $ throwE $ case direction of
-    Debit -> insufficientBalance
-    Credit -> accountNotFound
+  when (changed /= (1 :: Int64)) $ case direction of
+    Debit -> throwE insufficientBalance
+    -- a credit matches no row either where the account is gone or where it
+    -- has no room left for the amount, and the two are not the same answer
+    Credit -> do
+      mperson <- lift $ get key
+      throwE $ case mperson of
+        Nothing -> accountNotFound
+        Just _ -> ledgerAmountOutOfRange
   balanceAfter <- exceptTMaybeT accountNotFound $ fmap personBalance <$> get key
   _ <- lift $ insert $ LedgerEntry
     { ledgerEntryPersonId = key
@@ -316,8 +344,3 @@ reasonDescribes Debit  Winnings       = False
 -- eg @ledgerReference "offer" "42"@ is @"offer:42"@
 ledgerReference :: Text -> Text -> Text
 ledgerReference kind recordId = kind <> ":" <> recordId
-
--- | 'ledgerReference' of a record, which is identified by a number
-ledgerReferenceOfKey :: Text -> Int64 -> Text
-ledgerReferenceOfKey kind key =
-  ledgerReference kind (Text.pack (show key))

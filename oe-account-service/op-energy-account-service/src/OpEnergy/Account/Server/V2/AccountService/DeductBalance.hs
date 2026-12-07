@@ -24,6 +24,9 @@ import           Database.Persist.Postgresql
 import           Data.OpEnergy.Account.API.V2.LedgerReason
                  ( LedgerReason(..)
                  )
+import           Data.OpEnergy.Account.API.V2.LedgerReference
+                 ( LedgerReference(..)
+                 )
 import           Data.OpEnergy.Account.API.V2.BalanceAdjustRequest
                  ( BalanceAdjustRequest(..)
                  )
@@ -106,7 +109,7 @@ deductBalance secret request =
         amount
         funds
         (fromMaybe Stake (reason request))
-        (reference request)
+        (fmap unLedgerReference (reference request))
         Nothing -- a stake has no other side yet: the contract is made of two
         (utcTimeToPOSIXSeconds nowUTC)
     return (balanceAfter, funds)

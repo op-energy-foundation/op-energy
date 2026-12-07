@@ -20,6 +20,7 @@ import           Data.Aeson.Types           (Parser)
 import           Data.Swagger
 import           Control.Lens
 import           Data.Text                  (Text)
+import           Data.Char (isControl, isSpace)
 import qualified Data.Text as Text
 import           Data.Typeable              (Typeable)
 import           GHC.Generics
@@ -65,15 +66,32 @@ maxBodyLength = 2000
 
 -- | a link is a route of the frontend and is rendered as one, so it has
 -- to be a path of this site and not somewhere else: without this a caller
--- could put an absolute URL in it and have the app link to another site
+-- could put an absolute URL in it and have the app link to another site.
+--
+-- Beginning with a slash is not enough on its own. A browser normalises a
+-- backslash to a slash and drops tabs and newlines before it resolves a
+-- URL, so "/\outside.example/path" and a slash followed by a tab and
+-- another slash both end up as protocol-relative URLs pointing somewhere
+-- else. Those spellings are refused here with the plain "//" one
 everifyNotificationLink :: Text -> Either Text Text
 everifyNotificationLink raw
   | Text.null raw = Left "link: must not be empty"
   | not (Text.isPrefixOf "/" raw) = Left "link: must be a path, beginning /"
   -- "//host" is a protocol-relative URL, which leaves this site
   | Text.isPrefixOf "//" raw = Left "link: must not be protocol-relative"
+  -- and so is "/\host": a browser reads a backslash in a URL as a
+  -- slash, so the prefix above is not the only spelling of it
+  | Text.any (== '\\') raw = Left "link: must not contain a backslash"
+  -- a tab, a newline or a carriage return is dropped from a URL before it
+  -- is resolved, so "/<tab>/host" is read as "//host" as well. Refused
+  -- rather than stripped: a link, which has to be rewritten to be safe,
+  -- is not a route of this frontend to begin with
+  | Text.any isForbidden raw =
+      Left "link: must not contain whitespace or control characters"
   | Text.length raw > 200 = Left "link: too long"
   | otherwise = Right raw
+  where
+    isForbidden c = isSpace c || isControl c
 
 everifyBounded :: Text -> Int -> Text -> Either Text Text
 everifyBounded what limit raw

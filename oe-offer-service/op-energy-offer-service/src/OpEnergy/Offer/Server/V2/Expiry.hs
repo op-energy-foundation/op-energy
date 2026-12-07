@@ -1,13 +1,13 @@
 {-- | Offer expiry sweep, run per scheduler tick.
  -}
-{-# LANGUAGE TemplateHaskell #-}
 module OpEnergy.Offer.Server.V2.Expiry
   ( expireStaleOffers
   ) where
 
 import           Control.Monad(forM, forM_)
-import           Control.Monad.IO.Class(MonadIO)
-import           Data.Maybe(fromMaybe)
+import           Control.Monad.IO.Class(liftIO, MonadIO)
+import           Control.Monad.Trans(lift)
+import           Control.Monad.Trans.Except(ExceptT(..))
 import qualified Data.Text as Text
 
 import           Database.Persist.Postgresql
@@ -27,6 +27,11 @@ import           Data.OpEnergy.Account.API.V2.NotificationText
 
 import           OpEnergy.Offer.Server.V1.Time(getCurrentTimeDB)
 import           OpEnergy.Offer.Server.V1.Class(AppT, profile, withDBTransaction)
+
+import           OpEnergy.Error
+                 ( CallstackError, runExceptPrefixT
+                 , catchBadRequest
+                 )
 import           OpEnergy.Offer.Server.V1.Offer
 import           OpEnergy.Offer.Server.V1.OfferService
                    ( refundAndCloseOffer
@@ -38,47 +43,55 @@ import           OpEnergy.Offer.Server.V1.LiveEvent
                    )
 import           OpEnergy.Offer.Server.V1.WebSocketService
                    ( publishLiveEvent
-                   , withLiveEventOrder
+                   , withLiveEventOrderE
                    )
 import qualified OpEnergy.Offer.Server.V1.NotificationClient
                    as NotificationClient
 
--- | Expires the open offers, which can not be accepted anymore at the given
--- chain tip (see 'notAcceptableAtFilter'): once the tip has passed an
--- offer's validTillBlock or has reached its target block. Each is closed
--- with the matchedCount it has when it is closed, and its creator refunded
--- the stake of its unmatched contracts. An offer, whose matchedCount an
--- accept changes while it is being closed, is left to the next call; a
--- cancelled one is not expired; a failed refund is logged by
--- 'refundAndCloseOffer'. Returns the number of offers closed by this call.
-expireStaleOffers :: (MonadIO m, MonadMonitor m) => BlockHeight -> AppT m Int
+-- | Closes every offer, whose target block the chain tip has passed, and
+-- answers with the number closed.
+--
+-- A failure is returned rather than counted as nothing to do: the sweep
+-- runs again on the next tick either way, but the scheduler is told the
+-- difference between a tick, which found no stale offers, and a tick,
+-- which could not look.
+expireStaleOffers
+  :: (MonadIO m, MonadMonitor m)
+  => BlockHeight
+  -> AppT m (Either CallstackError Int)
 expireStaleOffers tipHeight =
-  let name = "V2.Expiry.expireStaleOffers"
-  in profile name $ do
-  now <- getCurrentTimeDB
-  -- a failed query is logged by withDBTransaction; the sweep retries next tick
-  staleOfferIds <- fromMaybe [] <$> withDBTransaction "selectKeysList"
+    let name = "V2.Expiry.expireStaleOffers"
+    in profile name $ runExceptPrefixT name $ do
+  now <- liftIO getCurrentTimeDB
+  -- the sweep has nothing to work from when this fails, so it stops here
+  -- instead of reading a failed query as "no offer is stale"
+  staleOfferIds <- ExceptT $ withDBTransaction "selectKeysList"
     ( selectKeysList
-      ( [ OfferStatus ==. Open ] ++ notAcceptableAtFilter tipHeight )
+      ( ( OfferStatus ==. Open ) : notAcceptableAtFilter tipHeight )
       []
     )
   results <- forM staleOfferIds $ \offerId -> do
-    mclosed <- withLiveEventOrder $ do
-      mclosedV <- refundAndCloseOffer offerId Expired now
-      forM_ mclosedV $ \(offerVal, _refunded, ecredited) ->
-        publishLiveEvent $! broadcastWithBalances
-          (LiveMessageOfferChanged
-            (offerInfoFromEntity (Entity offerId offerVal)))
-          (changedBalance (offerPersonUUID offerVal) ecredited)
-      return mclosedV
+    mclosed <- withLiveEventOrderE $ do
+      emclosed <- ExceptT $ catchBadRequest $ refundAndCloseOffer offerId Expired now
+      case emclosed of
+        (Left _badRequestError) -> profileBadRequestHitBranch
+          where
+          profileBadRequestHitBranch = lift $ profile "badRequest" $! return Nothing
+        Right mclosedV -> do
+          forM_ mclosedV $ \(offerVal, _refunded, ecredited) ->
+            lift $ publishLiveEvent $! broadcastWithBalances
+              (LiveMessageOfferChanged
+                (offerInfoFromEntity (Entity offerId offerVal)))
+              (changedBalance (offerPersonUUID offerVal) ecredited)
+          return mclosedV
     -- told after the offer is closed and the event is published, and
     -- outside the order lock: the notification is a call to the account
     -- service, and holding the lock across it would stop every other
     -- change of this service for as long as that call takes
     forM_ mclosed $ \(offerVal, refunded, ecredited) ->
-      notifyExpired offerId offerVal refunded ecredited
+      lift $ notifyExpired offerId offerVal refunded ecredited
     return mclosed
-  return $! length [ () | Just _ <- results ]
+  return $! length [ () | (Just _)<- results ]
 
 -- | tells an offer's creator that it expired and what came back.
 --

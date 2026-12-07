@@ -193,12 +193,17 @@ offerInfoFromEntity (Entity key offerVal) = offerInfoFrom (tshow (fromSqlKey key
 -- 'C.settlementConfirmations' exactly when the settlement sweep takes the
 -- contract -- which is what the sweep waits for.
 --
+-- Never more than 'C.settlementConfirmations': a live contract at a
+-- higher tip is one the settlement sweep has not reached yet, not one
+-- with more confirmations than a settled contract reports.
+--
 -- Example:
 --
 -- > liveConfirmations tip targetBlock
 liveConfirmations :: BlockHeight -> Natural Int -> Word64
 liveConfirmations tip targetBlock =
-  fromIntegral (max 0 (fromNatural tip - fromNatural targetBlock))
+  min C.settlementConfirmations
+    (fromIntegral (max 0 (fromNatural tip - fromNatural targetBlock)))
 
 -- | how an offer is referred to in an account's ledger, eg @"offer:42"@
 offerReference :: OfferId -> Text
