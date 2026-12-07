@@ -32,9 +32,6 @@ import           Data.OpEnergy.Account.API.V1.UUID
 import           Data.OpEnergy.Account.API.V2.LoginResult
                  ( LoginResult(..)
                  )
-import           Data.OpEnergy.Account.API.V2.NotificationKind
-                 ( NotificationKind(..)
-                 )
 
 import           OpEnergy.Account.Server.V1.Config
 import           OpEnergy.Account.Server.V1.Class
@@ -43,7 +40,7 @@ import           OpEnergy.Account.Server.V1.Metrics(MetricsState(..))
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByHashedSecret)
 import           OpEnergy.Account.Server.V1.Notification
-                 ( Notification(..)
+                 ( insertSecretLinkSignInTx
                  )
 import           OpEnergy.Account.Server.V1.Person
 
@@ -111,26 +108,7 @@ login secret =
         ]
         [ PersonLoginsCount +=. 1 ]
       if raised /= 1 then return Nothing else do
-        -- written in the transaction, which admits the login, as the
-        -- welcome of a new account is written in the one, which creates
-        -- it: a login, which is admitted and not announced, is the case
-        -- this is here to make visible, so the two are not left able to
-        -- come apart
-        insert_ $ Notification
-          { notificationPersonId = personKey
-          , notificationUuid = notificationUUID
-          , notificationKind = System
-          , notificationTitle = "Your secret link was used to sign in"
-          , notificationBody =
-              "Somebody signed in to this account with its secret link.\
-              \ If that was not you, open your profile and generate a new\
-              \ link: the one, which was used, stops working as soon as\
-              \ you do."
-          , notificationLink = Just "/profile"
-          , notificationReference = Nothing
-          , notificationReadAt = Nothing
-          , notificationCreatedAt = now
-          }
+        insertSecretLinkSignInTx personKey notificationUUID now
         mrow <- get personKey
         return $! fmap personLoginsCount mrow
   loginsCount <- exceptTMaybeT accountBanned $! return mcounted

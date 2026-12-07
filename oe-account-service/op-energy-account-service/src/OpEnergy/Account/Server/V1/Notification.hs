@@ -31,6 +31,7 @@ module OpEnergy.Account.Server.V1.Notification
   ( Notification(..)
   , NotificationId
   , migrateNotification
+  , insertSecretLinkSignInTx
   , notificationsPageTx
   , unreadCountTx
   , markReadTx
@@ -89,6 +90,42 @@ instance PersistField NotificationKind where
   fromPersistValue v = fromPersistValue v >>= notificationKindFromText
 instance PersistFieldSql NotificationKind where
   sqlType _ = SqlString
+
+-- | tells an account that its secret link was used to sign in.
+--
+-- A secret link is a permanent credential, so somebody, who has come by
+-- one, signs in with it exactly as its owner would. Rotating the secret
+-- is the only way to stop a link, which has leaked, and an account cannot
+-- decide to rotate what it does not know has been used.
+--
+-- Written here rather than once per route because both routes, which
+-- accept a secret, have to write it: the V1 'login' and the V2 one. A
+-- notification, which only one of them writes, leaves the other route a
+-- way to sign in unannounced, which is the whole of what this is for.
+--
+-- The uuid and the time are passed in, as both come from IO, and this
+-- runs inside the caller's transaction -- the one, which admits the
+-- login -- so a login is never admitted without being announced.
+insertSecretLinkSignInTx
+  :: MonadIO m
+  => PersonId
+  -> UUID NotificationInfo
+  -> POSIXTime
+  -> ReaderT SqlBackend m ()
+insertSecretLinkSignInTx personKey uuidV now = insert_ $ Notification
+  { notificationPersonId = personKey
+  , notificationUuid = uuidV
+  , notificationKind = System
+  , notificationTitle = "Your secret link was used to sign in"
+  , notificationBody =
+      "Somebody signed in to this account with its secret link.\
+      \ If that was not you, open your profile and generate a new link:\
+      \ the one, which was used, stops working as soon as you do."
+  , notificationLink = Just "/profile"
+  , notificationReference = Nothing
+  , notificationReadAt = Nothing
+  , notificationCreatedAt = now
+  }
 
 -- | one page of an account's notifications, newest first, and whether
 -- there are older ones after it.
