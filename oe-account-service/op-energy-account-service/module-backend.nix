@@ -198,6 +198,19 @@ in
         limit_conn_zone $limited_ip_key zone=websocket:10m;
         limit_conn_status 429;
 
+        # a secret link carries an account's permanent credential in its
+        # query string, and the combined format nginx logs by default
+        # records $request, which contains one. $uri is the path alone, so a
+        # credential, which arrives in a query, is never written down.
+        # Declared at the http level because log_format may not appear
+        # inside a server block, and applied here so that no vhost built
+        # from this config can log one by omission
+        log_format oe_no_query '$remote_addr - $remote_user [$time_local] '
+                               '"$request_method $uri $server_protocol" '
+                               '$status $body_bytes_sent '
+                               '"$http_referer" "$http_user_agent"';
+        access_log /var/log/nginx/access.log oe_no_query;
+
         map $http_accept_language $header_lang {
                 default en-US;
                 ~*^en-US en-US;
