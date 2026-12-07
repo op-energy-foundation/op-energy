@@ -42,6 +42,7 @@ module OpEnergy.Account.Server.V1.Notification
   , notificationInfoFromRow
   ) where
 
+import           Control.Monad (void)
 import           Control.Monad.IO.Class (MonadIO)
 import           Control.Monad.Trans.Reader (ReaderT)
 import           Data.Int (Int64)
@@ -106,13 +107,21 @@ instance PersistFieldSql NotificationKind where
 -- The uuid and the time are passed in, as both come from IO, and this
 -- runs inside the caller's transaction -- the one, which admits the
 -- login -- so a login is never admitted without being announced.
+--
+-- insertUnique rather than insert_, because the row carries
+-- 'UniqueNotificationUUID' and the uuid is drawn by 'generateRandomUUID',
+-- whose generator is seeded from the clock: two of them can coincide. An
+-- insert_, which hit that, would raise out of the transaction and fail
+-- the login -- and this module does not get to fail a caller, which has
+-- already done the thing it describes. A collision therefore loses the
+-- notification and not the sign-in.
 insertSecretLinkSignInTx
   :: MonadIO m
   => PersonId
   -> UUID NotificationInfo
   -> POSIXTime
   -> ReaderT SqlBackend m ()
-insertSecretLinkSignInTx personKey uuidV now = insert_ $ Notification
+insertSecretLinkSignInTx personKey uuidV now = void $ insertUnique $ Notification
   { notificationPersonId = personKey
   , notificationUuid = uuidV
   , notificationKind = System
