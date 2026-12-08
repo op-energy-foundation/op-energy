@@ -22,6 +22,7 @@ import           Data.OpEnergy.Account.API.V2.Bolt11Invoice
                  )
 import           Data.OpEnergy.Account.API.V2.PaymentHash
                  ( defaultPaymentHash
+                 , unPaymentHash
                  )
 import           Data.OpEnergy.Account.API.V2.WalletMode (WalletMode(..))
 import           OpEnergy.Account.Server.V1.Config
@@ -29,7 +30,9 @@ import           OpEnergy.Account.Server.V1.Config
                  )
 import           OpEnergy.Account.Server.V1.Person (PersonId)
 import           OpEnergy.Account.Server.V1.Wallet.LNBits (msatsToSats)
-import           OpEnergy.Account.Server.V1.Wallet.Mock (invoiceIsPayable)
+import           OpEnergy.Account.Server.V1.Wallet.Mock
+                 ( invoiceIsPayable, payableInvoiceHash
+                 )
 import           OpEnergy.Account.Server.V1.WalletInvoiceReservation
                  ( hasInvoiceSlot
                  )
@@ -39,7 +42,7 @@ import           OpEnergy.Account.Server.V1.WalletRateLimit
                  )
 import           OpEnergy.Account.Server.V1.WalletReconcile
                  ( UnknownOutgoing(..), decideUnknownOutgoing
-                 , invoiceIsWrittenOff
+                 , invoiceIsWrittenOff, paymentHashText
                  )
 import           OpEnergy.Account.Server.V2.WalletAPI.GetTransactions
                  ( pageOffset
@@ -53,6 +56,9 @@ main = hspec $ do
   describe "takeWalletAttempt" takeWalletAttemptSpec
   describe "pageOffset" pageOffsetSpec
   describe "invoiceIsPayable" invoiceIsPayableSpec
+  describe "payableInvoiceHash" payableInvoiceHashSpec
+  describe "walletPaymentStatus" walletPaymentStatusSpec
+  describe "paymentHashText" paymentHashTextSpec
   describe "decideUnknownOutgoing" decideUnknownOutgoingSpec
   describe "invoiceIsWrittenOff" invoiceIsWrittenOffSpec
   describe "everifyWalletConfig" everifyWalletConfigSpec
@@ -201,28 +207,33 @@ pageOffsetSpec = do
   it "refuses the largest page number there is" $
     pageOffset (maxBound :: Int) 10 `shouldBe` Nothing
 
+-- | a waiting incoming invoice of 1000 sats, which expires at 200: the row
+-- the wallet specs start from, each changing the one field it is about
+waitingInvoice :: WalletPayment
+waitingInvoice = WalletPayment
+  { walletPaymentPersonId = toSqlKey 1
+  , walletPaymentDirection = Incoming
+  , walletPaymentStatus = Pending
+  , walletPaymentAmountSats = Sats 1000
+  , walletPaymentFeeSats = Sats 0
+  , walletPaymentPaymentHash = Just defaultPaymentHash
+  , walletPaymentInvoice = Just defaultBolt11Invoice
+  , walletPaymentNote = Nothing
+  , walletPaymentExpiresAt = Just 200
+  , walletPaymentCreditedAt = Nothing
+  , walletPaymentMadeAtWallet = Just "mock"
+  , walletPaymentUnknownSince = Nothing
+  , walletPaymentCheckingId = Nothing
+  , walletPaymentCreatedAt = 100
+  , walletPaymentUpdatedAt = 100
+  }
+
 -- | an invoice is payable while it is waiting and its expiry has not gone
 -- by. The expiry was recorded and never read, so an invoice stayed payable
 -- for good
 invoiceIsPayableSpec :: Spec
 invoiceIsPayableSpec = do
-  let invoice = WalletPayment
-        { walletPaymentPersonId = toSqlKey 1
-        , walletPaymentDirection = Incoming
-        , walletPaymentStatus = Pending
-        , walletPaymentAmountSats = Sats 1000
-        , walletPaymentFeeSats = Sats 0
-        , walletPaymentPaymentHash = defaultPaymentHash
-        , walletPaymentInvoice = defaultBolt11Invoice
-        , walletPaymentNote = Nothing
-        , walletPaymentExpiresAt = Just 200
-        , walletPaymentCreditedAt = Nothing
-        , walletPaymentMadeAtWallet = Just "mock"
-        , walletPaymentUnknownSince = Nothing
-        , walletPaymentCheckingId = Nothing
-        , walletPaymentCreatedAt = 100
-        , walletPaymentUpdatedAt = 100
-        }
+  let invoice = waitingInvoice
 
   it "is payable while it waits and its expiry is ahead" $
     invoiceIsPayable 150 invoice `shouldBe` True
@@ -244,6 +255,77 @@ invoiceIsPayableSpec = do
   it "is not payable once it has been written off" $
     invoiceIsPayable 150 invoice { walletPaymentStatus = Expired }
       `shouldBe` False
+
+  -- the row of an invoice, which is being created, is written before the
+  -- wallet is asked and carries neither hash nor invoice yet. Nothing can
+  -- be paid against it, and a backend, which treated it as waiting, would
+  -- settle an invoice the wallet has never made
+  it "is not payable while it is still being created" $
+    invoiceIsPayable 150 invoice
+      { walletPaymentStatus = CreationPending
+      , walletPaymentPaymentHash = Nothing
+      , walletPaymentInvoice = Nothing
+      , walletPaymentExpiresAt = Nothing
+      }
+      `shouldBe` False
+
+-- | the hash of an invoice, which can be paid now. It answers the hash and
+-- whether the invoice is payable as one question, so the branch, which
+-- pays, has the hash it reports without unwrapping it again
+payableInvoiceHashSpec :: Spec
+payableInvoiceHashSpec = do
+  let invoice = waitingInvoice
+
+  it "answers the hash of an invoice, which is waiting" $
+    payableInvoiceHash 150 invoice `shouldBe` Just defaultPaymentHash
+
+  it "answers nothing for an invoice, whose expiry has gone by" $
+    payableInvoiceHash 201 invoice `shouldBe` Nothing
+
+  it "answers nothing for an invoice, which has been paid" $
+    payableInvoiceHash 150 invoice { walletPaymentStatus = Settled }
+      `shouldBe` Nothing
+
+  it "answers nothing for an invoice, which is still being created" $
+    payableInvoiceHash 150 invoice
+      { walletPaymentStatus = CreationPending
+      , walletPaymentPaymentHash = Nothing
+      , walletPaymentExpiresAt = Nothing
+      }
+      `shouldBe` Nothing
+
+-- | a status is written to the database as text and read back from it, so
+-- a status, which does not survive the round trip, is a row no build can
+-- read afterwards
+walletPaymentStatusSpec :: Spec
+walletPaymentStatusSpec = do
+  it "reads back every status it writes" $
+    mapM_
+      (\status->
+         walletPaymentStatusFromText (walletPaymentStatusToText status)
+           `shouldBe` Right status)
+      ([ minBound .. maxBound ] :: [WalletPaymentStatus])
+
+  it "writes the status of an invoice, which is being created" $
+    walletPaymentStatusToText CreationPending `shouldBe` "creation_pending"
+
+  it "refuses a status it does not know" $
+    walletPaymentStatusFromText "whatever me"
+      `shouldBe` Left "WalletPaymentStatus: unknown status: whatever me"
+
+-- | the hash of a payment as a log line names it: a payment, which is
+-- being asked about, always carries one, and the stand-in is what keeps
+-- the line readable rather than a hash, which can be missing
+paymentHashTextSpec :: Spec
+paymentHashTextSpec = do
+  let payment = waitingInvoice
+
+  it "names the hash of a payment, which carries one" $
+    paymentHashText payment `shouldBe` unPaymentHash defaultPaymentHash
+
+  it "stands in for the hash of a payment, which carries none" $
+    paymentHashText payment { walletPaymentPaymentHash = Nothing }
+      `shouldBe` "a payment without a payment hash"
 
 -- | the sats of an outgoing payment, which the wallet does not have, are
 -- given back once it can no longer be in flight -- counted from the first

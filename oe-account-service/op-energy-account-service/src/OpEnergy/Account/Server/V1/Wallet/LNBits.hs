@@ -87,6 +87,9 @@ import qualified OpEnergy.Account.Server.V1.Config
                  as Config (walletCallDeadlineSecs)
 import           OpEnergy.Account.Server.V1.Person (PersonId)
 import           OpEnergy.Account.Server.V1.Wallet.Class
+import           OpEnergy.Account.Server.V1.WalletInvoiceReservation
+                 ( lockPersonTx
+                 )
 import qualified OpEnergy.Account.Server.V1.Wallet.LNBits.Client
                  as LNBits
                  ( CreateInvoiceRequest(..), DecodeRequest(..)
@@ -100,7 +103,9 @@ import qualified OpEnergy.Account.Server.V1.Wallet.LNBits.Client
 import           OpEnergy.Account.Server.V1.WalletPayment
 import           OpEnergy.Error
                  ( CallstackError, dbQueryError, eitherException
-                 , walletAPIError, walletFeeAboveReserve, walletInvoiceAlreadyPaid
+                 , invoiceCreationWrittenOff
+                 , walletAPIError, walletFeeAboveReserve
+                 , walletInvoiceAlreadyPaid
                  , walletInvoicePaidByAnother
                  , walletPaymentNotMade
                  , walletSelfPaymentNotAllowed, walletUnreachable
@@ -194,12 +199,24 @@ lnbitsWalletBackend url invoiceKey adminKey pool = WalletBackend
 -- | asks LNBits for an invoice and records it, so the scheduler knows
 -- there is a payment to ask about and the history has it.
 --
--- The invoice is created before it is recorded, as its hash is LNBits'
--- answer and not something this service can choose. An invoice, which was
--- created and could not then be recorded, is reported as an error and
--- logged with its hash by the caller: the sats of a payer, who pays it
--- anyway, are in the LNBits wallet and are credited by hand. Nothing is
--- lost, and the window is one failed DB write wide
+-- The row is written before the wallet is asked, as a 'CreationPending'
+-- payment, and is settled to 'Pending' with the hash and the invoice once
+-- LNBits has answered with them. Neither is something this service can
+-- choose, so the row carries neither until then.
+--
+-- Written afterwards instead, a database, which could not take the row,
+-- left an invoice only the wallet knew about: it stayed payable, and the
+-- sats of a payer, who paid it, arrived against nothing to credit and
+-- needed crediting by hand. Written first:
+--
+-- * a database, which can not take the row, fails the request with the
+--   wallet never asked,
+-- * a wallet, which refuses the request or does not answer it, leaves the
+--   row behind for the write-off: a call, which was answered by nothing,
+--   may still have made an invoice, and
+-- * a database, which fails once the wallet has answered, leaves the row
+--   behind as well, naming the account, the amount and the note of the
+--   invoice the wallet made
 createInvoice
   :: BaseUrl
   -> Text
@@ -209,9 +226,14 @@ createInvoice
   -> IO (Either CallstackError CreatedInvoice)
 createInvoice url invoiceKey identity pool params = runExceptT $ do
   let now = createInvoiceNow params
+  -- before the wallet is asked, so an invoice, which it makes, always has
+  -- a row of its own to be settled onto or to be written off
+  key <- ExceptT $ beginInvoice identity pool params
   -- given a deadline, as the slot, which is held while this call is made,
   -- stops counting once its ttl is up: without one the call could outlast
-  -- the slot and the account would hold more invoices than it may
+  -- the slot and the account would hold more invoices than it may. The
+  -- deadline is also what keeps the call inside the grace the row it has
+  -- just written is written off after
   answer <- ExceptT $ withDeadline $ callLNBits url
     $ LNBits.createInvoice invoiceKey
     $ LNBits.CreateInvoiceRequest
@@ -230,7 +252,7 @@ createInvoice url invoiceKey identity pool params = runExceptT $ do
         utcTimeToPOSIXSeconds
         (LNBits.paymentResponseExpiresAt answer)
   ExceptT
-    $ recordInvoice identity pool params paymentHashV invoiceV expiresAt
+    $ recordInvoiceAnswer pool params key paymentHashV invoiceV expiresAt
 
 -- | the hash and the invoice of an answer, verified as this service's own
 -- types rather than trusted as the text they arrived as
@@ -252,32 +274,44 @@ readInvoiceAnswer answer = do
          <> reason))
       Right
 
--- | records a created invoice as an incoming payment waiting to be paid
-recordInvoice
+-- | writes the row of an invoice, which is about to be asked for, and
+-- answers its key.
+--
+-- The row carries what this service already knows -- the account, the
+-- amount and the note -- and neither a hash nor an invoice, as both are
+-- the wallet's answer. It is 'CreationPending' until that answer settles
+-- it, so nothing counts it, credits it or asks the wallet about it in the
+-- meantime.
+--
+-- The wallet is named here rather than at the answer, so a row, which is
+-- written off, says which wallet holds the invoice it stands for
+beginInvoice
   :: Text
   -> Pool SqlBackend
   -> CreateInvoiceParams
-  -> PaymentHash
-  -> Bolt11Invoice
-  -> POSIXTime
-  -> IO (Either CallstackError CreatedInvoice)
-recordInvoice identity pool params paymentHashV invoiceV expiresAt = do
-  let now = createInvoiceNow params
-      amount = createInvoiceAmountSats params
-  -- insertUnique rather than insert: a hash, which is already recorded,
-  -- would otherwise raise a constraint violation as an exception and
-  -- answer the request with a bare 500
-  einserted <- eitherException $ flip runSqlPersistMPool pool
-    $ insertUnique $ WalletPayment
+  -> IO (Either CallstackError (Key WalletPayment))
+beginInvoice identity pool params = do
+  -- read inside the transaction rather than taken from the request: the
+  -- row is written off a grace after the moment it carries, so that
+  -- moment has to be the one it was written in. Read before the
+  -- transaction it would still be the moment this call reached the pool,
+  -- and a connection, which was waited for, would be spent out of the
+  -- grace before the wallet had been asked anything
+  einserted <- eitherException $ flip runSqlPersistMPool pool $ do
+    now <- liftIO getPOSIXTime
+    insert $ WalletPayment
       { walletPaymentPersonId = createInvoicePersonId params
       , walletPaymentDirection = Incoming
-      , walletPaymentStatus = Pending
-      , walletPaymentAmountSats = amount
+      , walletPaymentStatus = CreationPending
+      , walletPaymentAmountSats = createInvoiceAmountSats params
       , walletPaymentFeeSats = Sats 0
-      , walletPaymentPaymentHash = paymentHashV
-      , walletPaymentInvoice = invoiceV
+      -- both are the wallet's answer, which has not been asked for yet
+      , walletPaymentPaymentHash = Nothing
+      , walletPaymentInvoice = Nothing
       , walletPaymentNote = createInvoiceNote params
-      , walletPaymentExpiresAt = Just expiresAt
+      -- the expiry is the wallet's answer as well: an invoice, which does
+      -- not exist yet, stops being payable at no time at all
+      , walletPaymentExpiresAt = Nothing
       , walletPaymentCreditedAt = Nothing
       , walletPaymentMadeAtWallet = Just identity
       , walletPaymentUnknownSince = Nothing
@@ -285,15 +319,98 @@ recordInvoice identity pool params paymentHashV invoiceV expiresAt = do
       , walletPaymentCreatedAt = now
       , walletPaymentUpdatedAt = now
       }
-  return $! case einserted of
-    -- the invoice exists at the wallet and is not recorded here. Its hash
-    -- is named so a payment, which arrives for it, can be found
+  -- the request fails and the wallet is never asked, so there is no
+  -- invoice to be left behind
+  return $! either (const $! Left dbQueryError) Right einserted
+
+-- | records the wallet's answer onto the row, which was begun: the hash,
+-- the invoice and the expiry are written and the row becomes 'Pending',
+-- which is what makes the scheduler ask about it.
+--
+-- Named for the answer rather than for settling, as a settled payment is
+-- one, which has been paid, and this one has only been made.
+--
+-- The row is claimed out of 'CreationPending' by the write itself, so a
+-- row, which has since been written off, is not written onto afterwards
+recordInvoiceAnswer
+  :: Pool SqlBackend
+  -> CreateInvoiceParams
+  -> Key WalletPayment
+  -> PaymentHash
+  -> Bolt11Invoice
+  -> POSIXTime
+  -> IO (Either CallstackError CreatedInvoice)
+recordInvoiceAnswer pool params key paymentHashV invoiceV expiresAt = do
+  let amount = createInvoiceAmountSats params
+  -- the moment is read inside the transaction as well, so what the
+  -- scheduler orders by is the moment the row was written onto
+  eclaimed <- eitherException $ flip runSqlPersistMPool pool $ do
+    now <- liftIO getPOSIXTime
+    -- the account's row is locked first, so the answers of one account
+    -- are recorded one after another. Without it two of them read the
+    -- same count, both go on to write, and the second breaks a unique key
+    -- -- which rolls its transaction back, the write-off below with it,
+    -- and leaves the row for the scheduler to report as a lost invoice
+    _ <- lockPersonTx (createInvoicePersonId params)
+    -- counted before it is written, rather than left to the unique keys:
+    -- a write, which breaks one, raises a constraint violation as an
+    -- exception and answers the request with a bare 500, while the answer
+    -- this service owes is that the invoice is already recorded.
+    --
+    -- Both keys are counted, as either can hold the answer: the hash is
+    -- unique per account and direction, and so is the invoice
+    taken <- count
+      [ WalletPaymentPersonId ==. createInvoicePersonId params
+      , WalletPaymentDirection ==. Incoming
+      -- the row, which is being written onto, is not one of the rows,
+      -- which would collide with it
+      , WalletPaymentId !=. key
+      , FilterOr
+        [ WalletPaymentPaymentHash ==. Just paymentHashV
+        , WalletPaymentInvoice ==. Just invoiceV
+        ]
+      ]
+    if taken > (0 :: Int)
+      then do
+        -- the invoice is recorded, on the row, which already holds it, so
+        -- this row stands for nothing. Written off here rather than left
+        -- for the scheduler, which has no way of telling it from a row,
+        -- whose invoice was lost, and would report it as one
+        _ <- updateWhereCount
+          [ WalletPaymentId ==. key
+          , WalletPaymentStatus ==. CreationPending
+          ]
+          [ WalletPaymentStatus =. Failed
+          , WalletPaymentUpdatedAt =. now
+          ]
+        return Nothing
+      else fmap Just $ updateWhereCount
+        [ WalletPaymentId ==. key
+        , WalletPaymentStatus ==. CreationPending
+        ]
+        [ WalletPaymentStatus =. Pending
+        , WalletPaymentPaymentHash =. Just paymentHashV
+        , WalletPaymentInvoice =. Just invoiceV
+        , WalletPaymentExpiresAt =. Just expiresAt
+        , WalletPaymentUpdatedAt =. now
+        ]
+  return $! case eclaimed of
+    -- the invoice exists at the wallet and its row is still
+    -- CreationPending. Its hash is named so a payment, which arrives for
+    -- it, can be found, and the row itself names the account it is owed
+    -- to, so writeOffStaleInvoiceCreations reports it as well
     Left _ -> Left $! walletAPIError
       ( "an invoice was created but could not be recorded, so a payment "
      <> "of it needs crediting by hand. Its payment hash is "
      <> unPaymentHash paymentHashV
       )
     Right Nothing -> Left walletInvoiceAlreadyPaid
+    -- the row was not claimed: it had been written off, as the whole call
+    -- took longer than a row, which is being created, is waited on for.
+    -- The hash is carried by the error, so the invoice, which the wallet
+    -- made, can be found there
+    Right (Just claimed) | claimed /= (1 :: Int64) ->
+      Left $! invoiceCreationWrittenOff (unPaymentHash paymentHashV)
     Right (Just _) -> Right $! CreatedInvoice
       { createdInvoicePaymentHash = paymentHashV
       , createdInvoiceBolt11 = invoiceV
@@ -321,7 +438,7 @@ resolveInvoice
 resolveInvoice url invoiceKey pool asker invoiceV = do
   (mours, mpaidByAsker) <- flip runSqlPersistMPool pool $ do
     ours <- selectFirst
-      [ WalletPaymentInvoice ==. invoiceV
+      [ WalletPaymentInvoice ==. Just invoiceV
       , WalletPaymentDirection ==. Incoming
       ]
       [ Desc WalletPaymentId ]
@@ -330,7 +447,7 @@ resolveInvoice url invoiceKey pool asker invoiceV = do
     -- the wallet had no route, or no liquidity -- is not counted: its sats
     -- are back and the account is free to try the same invoice again
     paidByAsker <- selectFirst
-      [ WalletPaymentInvoice ==. invoiceV
+      [ WalletPaymentInvoice ==. Just invoiceV
       , WalletPaymentDirection ==. Outgoing
       , WalletPaymentPersonId ==. asker
       , WalletPaymentStatus <-. [ Pending, Settled ]
@@ -354,7 +471,7 @@ resolveInvoice url invoiceKey pool asker invoiceV = do
         $ LNBits.DecodeRequest (unBolt11Invoice invoiceV)
       paymentHashV <- ExceptT $ return $! readDecodedHash decoded
       mbyHash <- lift $ flip runSqlPersistMPool pool $ selectFirst
-        [ WalletPaymentPaymentHash ==. paymentHashV
+        [ WalletPaymentPaymentHash ==. Just paymentHashV
         , WalletPaymentDirection ==. Incoming
         ]
         [ Desc WalletPaymentId ]
@@ -371,7 +488,7 @@ resolveInvoice url invoiceKey pool asker invoiceV = do
         -- against one figure and debit it, while the wallet paid another
         Just (Entity _ payment) -> ResolvedInvoice
           { resolvedInvoiceAmountSats =
-              if walletPaymentInvoice payment == invoiceV
+              if walletPaymentInvoice payment == Just invoiceV
                 then walletPaymentAmountSats payment
                 else msatsToSats (LNBits.decodedInvoiceAmountMsats decoded)
           , resolvedInvoicePersonId = Just (walletPaymentPersonId payment)
@@ -436,7 +553,7 @@ payOverLightning url invoiceKey adminKey identity pool params =
   -- invoice of this service, which was handed in under another encoding
   -- of its hash, is still recognised as its own
   mours <- lift $ flip runSqlPersistMPool pool $ selectFirst
-    [ WalletPaymentPaymentHash ==. paymentHashV
+    [ WalletPaymentPaymentHash ==. Just paymentHashV
     , WalletPaymentDirection ==. Incoming
     ]
     [ Desc WalletPaymentId ]
@@ -467,7 +584,7 @@ payOverLightning url invoiceKey adminKey identity pool params =
   -- the wallet, and it is what would be sent
   let isOurOwnInvoice = maybe False
         (\(Entity _ ourInvoice)->
-           walletPaymentInvoice ourInvoice == payInvoiceBolt11 params)
+           walletPaymentInvoice ourInvoice == Just (payInvoiceBolt11 params))
         mours
   unless isOurOwnInvoice $ do
     reserveAnswer <- ExceptT $ callLNBits url $ LNBits.readFeeReserve
@@ -598,7 +715,7 @@ recordPendingPaymentTx identity params paymentHashV amount reserve now = do
   -- made. The first account to record the hash claims it wallet wide;
   -- the second is refused here, before the sats it was charged are kept
   claimedElsewhere <- count
-    [ WalletPaymentPaymentHash ==. paymentHashV
+    [ WalletPaymentPaymentHash ==. Just paymentHashV
     , WalletPaymentDirection ==. Outgoing
     , WalletPaymentStatus <-. [ Pending, Settled ]
     , WalletPaymentPersonId !=. payInvoicePersonId params
@@ -613,8 +730,8 @@ recordPendingPaymentTx identity params paymentHashV amount reserve now = do
       , walletPaymentStatus = Pending
       , walletPaymentAmountSats = amount
       , walletPaymentFeeSats = reserve
-      , walletPaymentPaymentHash = paymentHashV
-      , walletPaymentInvoice = payInvoiceBolt11 params
+      , walletPaymentPaymentHash = Just paymentHashV
+      , walletPaymentInvoice = Just (payInvoiceBolt11 params)
       , walletPaymentNote = Nothing
       , walletPaymentExpiresAt = Nothing
       , walletPaymentCreditedAt = Nothing
@@ -632,7 +749,7 @@ recordPendingPaymentTx identity params paymentHashV amount reserve now = do
       -- The status is matched in the write itself, so of two attempts,
       -- which arrive together, only one takes it up
       Nothing -> fmap (== 1) $ updateWhereCount
-        [ WalletPaymentPaymentHash ==. paymentHashV
+        [ WalletPaymentPaymentHash ==. Just paymentHashV
         , WalletPaymentPersonId ==. payInvoicePersonId params
         , WalletPaymentDirection ==. Outgoing
         , WalletPaymentStatus <-. [ Failed, Expired ]
@@ -662,7 +779,7 @@ recordPendingPaymentTx identity params paymentHashV amount reserve now = do
         -- another amount or payee, and it is this invoice, which is sent.
         -- Left as the attempt before set it, the row would name an
         -- invoice nobody paid and every lookup by invoice would read it
-        , WalletPaymentInvoice =. payInvoiceBolt11 params
+        , WalletPaymentInvoice =. Just (payInvoiceBolt11 params)
         ]
   if recorded
     then return $! Right ()
@@ -784,7 +901,7 @@ recordCheckingId pool personKey paymentHashV startedAt checkingId = do
       -- the interval has passed
       now <- getPOSIXTime
       _ <- eitherException $ flip runSqlPersistMPool pool $ updateWhereCount
-        [ WalletPaymentPaymentHash ==. paymentHashV
+        [ WalletPaymentPaymentHash ==. Just paymentHashV
         , WalletPaymentPersonId ==. personKey
         , WalletPaymentDirection ==. Outgoing
         -- the attempt this answer belongs to, not merely the row: an
@@ -875,7 +992,7 @@ finishPayment pool personKey paymentHashV startedAt status mfee back reason
     -- another attempt with another amount and another reserve. The hash
     -- with the account and the direction is unique, so this is one row
     claimed <- updateWhereCount
-      [ WalletPaymentPaymentHash ==. paymentHashV
+      [ WalletPaymentPaymentHash ==. Just paymentHashV
       , WalletPaymentPersonId ==. personKey
       , WalletPaymentDirection ==. Outgoing
       , WalletPaymentCreatedAt ==. startedAt

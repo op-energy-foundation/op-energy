@@ -52,8 +52,31 @@ data WalletPaymentDirection
 data WalletPaymentStatus
   = Pending -- ^ issued or in flight, the balance has not moved yet
   | Settled -- ^ paid, the balance has moved and the ledger has its entry
-  | Failed -- ^ the payment did not go through, any stake is already back
+  -- | the payment did not go through, any stake is already back. An
+  -- invoice, whose creation was written off, is recorded as this as well:
+  -- no invoice of it was ever answered to the account, and nothing was
+  -- taken for it
+  | Failed
   | Expired -- ^ nobody paid the invoice in time
+  | CreationPending
+    -- ^ incoming only: the row of an invoice, which is being asked for
+    -- right now. It is written before the wallet is called, so a wallet,
+    -- which answers an invoice this service then fails to record, leaves
+    -- a row naming the account and the amount rather than an invoice only
+    -- the wallet knows about. It carries no hash and no invoice, as both
+    -- are the wallet's answer, and both are written onto it once the
+    -- wallet has given them, which is what makes it 'Pending'.
+    --
+    -- Two things read such a row: the call, which began it, writes the
+    -- wallet's answer onto it, and
+    -- 'OpEnergy.Account.Server.V1.WalletReconcile.writeOffStaleInvoiceCreations'
+    -- writes it off once the call can no longer be running. Nothing
+    -- counts it against the invoices an account may hold, credits it, or
+    -- asks the wallet about it.
+    --
+    -- Last of the constructors, so the derived 'Ord' of the ones before
+    -- it is unchanged; the status itself is stored as text rather than by
+    -- index
   deriving (Show, Eq, Ord, Generic, Enum, Bounded)
 
 walletPaymentDirectionToText :: WalletPaymentDirection -> Text
@@ -71,13 +94,15 @@ walletPaymentStatusToText Pending = "pending"
 walletPaymentStatusToText Settled = "settled"
 walletPaymentStatusToText Failed  = "failed"
 walletPaymentStatusToText Expired = "expired"
+walletPaymentStatusToText CreationPending = "creation_pending"
 
 walletPaymentStatusFromText :: Text -> Either Text WalletPaymentStatus
-walletPaymentStatusFromText "pending" = Right Pending
-walletPaymentStatusFromText "settled" = Right Settled
-walletPaymentStatusFromText "failed"  = Right Failed
-walletPaymentStatusFromText "expired" = Right Expired
-walletPaymentStatusFromText other     =
+walletPaymentStatusFromText "pending"          = Right Pending
+walletPaymentStatusFromText "settled"          = Right Settled
+walletPaymentStatusFromText "failed"           = Right Failed
+walletPaymentStatusFromText "expired"          = Right Expired
+walletPaymentStatusFromText "creation_pending" = Right CreationPending
+walletPaymentStatusFromText other              =
   Left $ "WalletPaymentStatus: unknown status: " <> other
 
 -- | UniqueWalletPaymentHashPersonDirection: one account records one
@@ -101,8 +126,8 @@ WalletPayment
   status WalletPaymentStatus
   amountSats Sats
   feeSats Sats -- what the payment cost on top of its amount, 0 for incoming
-  paymentHash PaymentHash
-  invoice Bolt11Invoice
+  paymentHash PaymentHash Maybe -- the wallet's own name for the invoice, which only the wallet can choose: Nothing until it has answered, so a CreationPending row has none yet
+  invoice Bolt11Invoice Maybe -- the invoice itself, which is the wallet's answer as well: Nothing until it has answered
   note Text Maybe
   expiresAt POSIXTime Maybe -- incoming only: when the invoice stops being payable
   creditedAt POSIXTime Maybe -- incoming only: when the balance was credited for it, so that happens exactly once
@@ -111,8 +136,8 @@ WalletPayment
   checkingId Text Maybe -- outgoing only: LNBits' own name for this attempt, which names the attempt rather than the invoice, so a payment is asked about as the one it is. Nothing where the wallet never answered, or for a row, which predates this
   createdAt POSIXTime
   updatedAt POSIXTime
-  UniqueWalletPaymentHashPersonDirection paymentHash personId direction
-  UniqueWalletPaymentPersonDirectionInvoice personId direction invoice -- one account pays one invoice once, whatever two requests race
+  UniqueWalletPaymentHashPersonDirection paymentHash personId direction !force -- forced, as the hash can be absent: a row, which is still being created, has no hash yet, and two NULLs do not collide, so an account can have more than one invoice being created at once. A row, which has a hash, is held to the key as it always was
+  UniqueWalletPaymentPersonDirectionInvoice personId direction invoice !force -- one account pays one invoice once, whatever two requests race. Forced for the same reason as the key above: an invoice, which is still being created, carries none yet
   deriving Eq Show Generic
 |]
 

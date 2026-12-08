@@ -27,9 +27,11 @@
 {-# LANGUAGE TemplateHaskell            #-}
 module OpEnergy.Account.Server.V1.WalletReconcile
   ( reconcilePendingPayments
+  , writeOffStaleInvoiceCreations
   , UnknownOutgoing(..)
   , decideUnknownOutgoing
   , invoiceIsWrittenOff
+  , paymentHashText
   ) where
 
 import           Control.Exception (throwIO)
@@ -44,24 +46,29 @@ import qualified Data.Text as Text
 import           Data.Text.Show (tshow)
 import           Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import           Database.Persist
-import           Database.Persist.Sql (updateWhereCount)
+import           Database.Persist.Sql (fromSqlKey, updateWhereCount)
 import           Prometheus (MonadMonitor)
 
 import           Data.OpEnergy.Account.API.V1.Sats (Sats(..))
 import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
 import           Data.OpEnergy.Account.API.V2.PaymentHash
-                 ( unPaymentHash
+                 ( PaymentHash, unPaymentHash
                  )
 
 import           OpEnergy.Account.Server.V1.Class
                  ( AppT, State(..), profile, runLogging, withDBTransaction
                  )
-import           OpEnergy.Account.Server.V1.Config (Config(..))
+import           OpEnergy.Account.Server.V1.Config
+                 ( Config(..), walletCallDeadlineSecs
+                 )
 import           OpEnergy.Account.Server.V1.LedgerEntry
                  ( LedgerDirection(..), adjustBalanceTx
                  )
 import           OpEnergy.Account.Server.V1.Wallet.Class
                  ( ObservedPayment(..), WalletBackend(..)
+                 )
+import           OpEnergy.Account.Server.V1.WalletInvoiceReservation
+                 ( cutoffBefore
                  )
 import           OpEnergy.Account.Server.V1.WalletPayment
 import           OpEnergy.Error
@@ -107,6 +114,7 @@ data UnknownOutgoing
 -- Example:
 --
 -- > decideUnknownOutgoing 3600 now (Just w) w Nothing == NoteUnknown
+
 -- | whether the wallet being asked is the wallet the payment was made at.
 --
 -- A payment belongs to the wallet, which made it: another wallet has no
@@ -175,6 +183,23 @@ invoiceIsWrittenOff grace now =
 maxPaymentsPerTick :: Int
 maxPaymentsPerTick = 50
 
+-- | the hash of a payment as a log line names it.
+--
+-- Every payment 'reconcilePendingPayments' hands on carries one: it reads
+-- only the rows, which have a hash, and the hash is read off the row
+-- before the wallet is asked anything. This is for the lines of the
+-- helpers, which are given the row rather than the hash, and the stand-in
+-- is what keeps such a line readable.
+--
+-- Example:
+--
+-- > paymentHashText payment { walletPaymentPaymentHash = Nothing }
+-- >   == "a payment without a payment hash"
+paymentHashText :: WalletPayment -> Text
+paymentHashText =
+  maybe "a payment without a payment hash" unPaymentHash
+    . walletPaymentPaymentHash
+
 -- | asks the wallet about the payments, which are still pending, and
 -- records the answers. Run from the scheduler.
 --
@@ -220,6 +245,12 @@ reconcilePendingPayments =
         $ selectList
           [ WalletPaymentStatus ==. Pending
           , WalletPaymentUpdatedAt <=. notAskedSince
+          -- the wallet is asked about a payment by its hash, so a row
+          -- without one can not be asked about. Only a row, which is
+          -- still being created, has none, and such a row is
+          -- CreationPending rather than Pending: this says so to the
+          -- reader and to the type checker rather than relying on it
+          , WalletPaymentPaymentHash !=. Nothing
           ]
           [ Asc WalletPaymentUpdatedAt, LimitTo maxPaymentsPerTick ]
       case mwaiting of
@@ -270,8 +301,27 @@ reconcilePendingPayments =
       => (Text -> IO (Either CallstackError ObservedPayment))
       -> Entity WalletPayment
       -> AppT m ()
-    askClaimed readPayment (Entity key payment) = do
-      let paymentHashV = walletPaymentPaymentHash payment
+    askClaimed readPayment (Entity key payment) =
+      case walletPaymentPaymentHash payment of
+        -- the read asks for a hash, so this is unreachable. It is
+        -- answered rather than left out, as the wallet is asked about a
+        -- payment by its hash and there would be nothing to ask with
+        Nothing -> runLogging $ $(logError)
+          ( "reconcilePendingPayments: a pending payment carries no "
+          <> "payment hash, so the wallet can not be asked about it"
+          )
+        Just paymentHashV -> askWithHash readPayment key payment paymentHashV
+
+    -- asks about one payment, whose own hash has been read off its row
+    askWithHash
+      :: (MonadIO m, MonadMonitor m)
+      => (Text -> IO (Either CallstackError ObservedPayment))
+      -> Key WalletPayment
+      -> WalletPayment
+      -> PaymentHash
+      -> AppT m ()
+    askWithHash readPayment key payment paymentHashV = do
+      let hashText = unPaymentHash paymentHashV
       -- guarded per payment, so one the wallet can not answer for is
       -- skipped and the rest of the tick still runs
       -- the wallet is asked about a hash, while an outgoing row of one hash
@@ -307,7 +357,7 @@ reconcilePendingPayments =
             -- as well leaves such a hash ambiguous rather than settling
             -- the attempt on a payment, which was never its own
             else count
-              [ WalletPaymentPaymentHash ==. paymentHashV
+              [ WalletPaymentPaymentHash ==. Just paymentHashV
               , WalletPaymentStatus <-. [ Pending, Settled ]
               ]
       case mambiguous of
@@ -316,19 +366,19 @@ reconcilePendingPayments =
           runLogging $ $(logError)
             ( "reconcilePendingPayments: could not count the accounts, "
             <> "which are waiting on the payment "
-            <> unPaymentHash paymentHashV
+            <> hashText
             )
           touchNow key payment
         Just waitingOnHash | waitingOnHash > 1 -> do
           runLogging $ $(logError)
             ( "reconcilePendingPayments: " <> tshow waitingOnHash
             <> " accounts are waiting on the payment "
-            <> unPaymentHash paymentHashV <> ", so what the wallet answers "
+            <> hashText <> ", so what the wallet answers "
             <> "about it does not say whose it is and the payment needs "
             <> "manual reconciliation"
             )
           touchNow key payment
-        Just _ -> askTheWallet readPayment key payment
+        Just _ -> askTheWallet readPayment key payment paymentHashV
 
     -- asks about one payment, whose wallet answer can be attributed to it
     askTheWallet
@@ -336,10 +386,11 @@ reconcilePendingPayments =
       => (Text -> IO (Either CallstackError ObservedPayment))
       -> Key WalletPayment
       -> WalletPayment
+      -> PaymentHash
       -> AppT m ()
-    askTheWallet readPayment key payment = do
+    askTheWallet readPayment key payment paymentHashV = do
       State{ wallet = walletV } <- ask
-      let paymentHashV = walletPaymentPaymentHash payment
+      let hashText = unPaymentHash paymentHashV
       -- asked about by the name the wallet gave this attempt where there
       -- is one, and by the hash otherwise. A hash names the invoice, so
       -- an invoice of this service, which somebody else paid, and another
@@ -348,8 +399,7 @@ reconcilePendingPayments =
       -- this, and one the wallet never answered for have no name, so they
       -- are asked about as they were
       eobserved <- liftIO $ eitherException $ readPayment
-        $ fromMaybe (unPaymentHash paymentHashV)
-            (walletPaymentCheckingId payment)
+        $ fromMaybe hashText (walletPaymentCheckingId payment)
       case eobserved of
         -- a call, which failed, says nothing about the payment: it is
         -- only noted as asked about, never written off. The wallet may
@@ -357,13 +407,13 @@ reconcilePendingPayments =
         Left err -> do
           runLogging $ $(logError)
             ( "reconcilePendingPayments: asking about the payment "
-            <> unPaymentHash paymentHashV <> " failed: " <> err
+            <> hashText <> " failed: " <> err
             )
           touchNow key payment
         Right (Left err) -> do
           runLogging $ $(logError)
             ( "reconcilePendingPayments: the wallet could not answer about "
-            <> "the payment " <> unPaymentHash paymentHashV <> ": "
+            <> "the payment " <> hashText <> ": "
             <> describeError err
             )
           touchNow key payment
@@ -380,7 +430,7 @@ reconcilePendingPayments =
               && not (answeredByOriginatingWallet payment walletV) -> do
               runLogging $ $(logError)
                 ( "reconcilePendingPayments: the outgoing payment "
-                <> unPaymentHash paymentHashV <> " was made at "
+                <> hashText <> " was made at "
                 <> maybe "a wallet, which was not recorded"
                      (\madeAt-> "the wallet " <> madeAt)
                      (walletPaymentMadeAtWallet payment)
@@ -414,7 +464,7 @@ reconcilePendingPayments =
       when (fee > reserve && walletPaymentDirection payment == Outgoing)
         $ runLogging $ $(logError)
         ( "reconcilePendingPayments: the payment "
-        <> unPaymentHash (walletPaymentPaymentHash payment) <> " cost "
+        <> paymentHashText payment <> " cost "
         <> tshow (unSats fee) <> " sats while " <> tshow (unSats reserve)
         <> " sats were reserved for it, so the wallet is short by the "
         <> "difference and needs manual reconciliation"
@@ -494,7 +544,7 @@ reconcilePendingPayments =
             runLogging $ $(logError)
               ( "reconcilePendingPayments: the wallet still does not have "
               <> "the outgoing payment "
-              <> unPaymentHash (walletPaymentPaymentHash payment)
+              <> paymentHashText payment
               <> ", which can no longer be in flight, so what was taken "
               <> "for it is given back"
               )
@@ -503,7 +553,7 @@ reconcilePendingPayments =
             runLogging $ $(logError)
               ( "reconcilePendingPayments: the wallet does not have the "
               <> "outgoing payment "
-              <> unPaymentHash (walletPaymentPaymentHash payment)
+              <> paymentHashText payment
               <> " yet, whose balance is taken, so the wait before it is "
               <> "given back starts now"
               )
@@ -513,7 +563,7 @@ reconcilePendingPayments =
             runLogging $ $(logError)
               ( "reconcilePendingPayments: the wallet does not have the "
               <> "outgoing payment "
-              <> unPaymentHash (walletPaymentPaymentHash payment)
+              <> paymentHashText payment
               <> " yet, whose balance is taken"
               )
             park key payment
@@ -524,7 +574,7 @@ reconcilePendingPayments =
           LeaveForAPerson -> do
             runLogging $ $(logError)
               ( "reconcilePendingPayments: the outgoing payment "
-              <> unPaymentHash (walletPaymentPaymentHash payment)
+              <> paymentHashText payment
               <> " was made at "
               <> maybe "a wallet, which was not recorded"
                    (\madeAt-> "the wallet " <> madeAt)
@@ -583,7 +633,7 @@ reconcilePendingPayments =
         then do
           runLogging $ $(logInfo)
             ( "reconcilePendingPayments: the invoice "
-            <> unPaymentHash (walletPaymentPaymentHash payment)
+            <> paymentHashText payment
             <> " expired without being paid and has not been paid since, "
             <> "so it is recorded as one, which was never paid"
             )
@@ -641,7 +691,7 @@ reconcilePendingPayments =
         -- withDBTransaction has logged what went wrong
         Nothing -> runLogging $ $(logError)
           ( "reconcilePendingPayments: could not record that the payment "
-          <> unPaymentHash (walletPaymentPaymentHash payment)
+          <> paymentHashText payment
           <> " was asked about"
           )
 
@@ -671,8 +721,7 @@ reconcilePendingPayments =
       -> POSIXTime
       -> AppT m ()
     finish key payment status mfee back reason now = do
-      let paymentHashV = walletPaymentPaymentHash payment
-          givesBack = walletPaymentDirection payment == Outgoing
+      let givesBack = walletPaymentDirection payment == Outgoing
                    && back > Sats 0
       mdone <- withDBTransaction "" $ do
         -- the row itself: a hash names a row each way round, and an
@@ -731,8 +780,121 @@ reconcilePendingPayments =
         -- withDBTransaction has logged what went wrong
         Nothing -> runLogging $ $(logError)
           ( "reconcilePendingPayments: the payment "
-          <> unPaymentHash paymentHashV <> " is "
+          <> paymentHashText payment <> " is "
           <> walletPaymentStatusToText status
           <> " at the wallet and could not be recorded as such, so it is "
           <> "left pending to be tried again"
+          )
+
+-- | writes off the rows of the invoices, which were being created and
+-- whose call is over.
+--
+-- A row is written before the wallet is asked and is settled onto the
+-- wallet's answer once it has one. One, which is still CreationPending
+-- once the call it stands for can no longer be running, is one of two
+-- things: a call,
+-- which never reached the wallet -- there is no invoice and nothing is
+-- owed -- or one, which answered with an invoice this service then failed
+-- to record. Which of the two it is can not be read from here: the hash,
+-- which would name the invoice at the wallet, is the answer, which was
+-- lost.
+--
+-- So the row is written off and reported with what it does know -- the
+-- account, the amount, the note and the wallet -- so an invoice, which
+-- was made, can be found at that wallet and credited by hand. It is
+-- written off as Failed, which is what it is for the account: no invoice
+-- of it was ever answered, and nothing was taken for it. Left as they
+-- are instead, the rows would collect for good.
+--
+-- The grace is the reservation ttl, the call deadline and a second.
+--
+-- The ttl alone does not bound the call: the validator only holds it a
+-- second above 'walletCallDeadlineSecs', and that second was sized for a
+-- slot, which stops counting early -- whose cost is a weakened invoice
+-- limit. Here the cost is the row of an invoice, which the wallet is
+-- still making, being written off under it, and the answer then having no
+-- row to be recorded onto: the very unrecorded invoice this row exists to
+-- prevent. The deadline on top outlasts the call whatever the ttl is.
+--
+-- The second on top of that is the truncation, which the ttl validator
+-- allows for in the same way: the moment a row was written is stored in
+-- whole seconds, so a row written at 100.99 carries 100 and is a second
+-- older than it is
+writeOffStaleInvoiceCreations :: (MonadIO m, MonadMonitor m) => AppT m ()
+writeOffStaleInvoiceCreations =
+    let name = "V1.writeOffStaleInvoiceCreations"
+    in profile name $ do
+  State{ config = config } <- ask
+  now <- liftIO getPOSIXTime
+  -- cutoffBefore, as it is the reservation's own reckoning of when
+  -- something, which was held for a call, has stopped counting, and it
+  -- keeps the cutoff out of the time before the epoch
+  let staleBefore = cutoffBefore
+        ( fromIntegral
+          ( configWalletInvoiceReservationTtlSecs config
+          + walletCallDeadlineSecs
+          + 1 -- the truncation, as the moment is stored in whole seconds
+          )
+        )
+        now
+  -- withDBTransaction, as this runs on the scheduler thread and the
+  -- process waits on any of its threads ending: an exception here would
+  -- take the API down with it rather than skipping a tick. It logs the
+  -- one it catches and answers Nothing
+  mstale <- withDBTransaction ""
+    -- read by when the row was last written rather than by when it was
+    -- made, as the two are the same moment for a row, which is being
+    -- created -- nothing writes to it while it waits -- and the index
+    -- over (status, updated_at) answers this read as it stands
+    $ selectList
+      [ WalletPaymentStatus ==. CreationPending
+      , WalletPaymentUpdatedAt <=. staleBefore
+      ]
+      [ Asc WalletPaymentUpdatedAt, LimitTo maxPaymentsPerTick ]
+  case mstale of
+    Nothing -> return ()
+    Just stale -> mapM_ writeOff stale
+  where
+    writeOff
+      :: (MonadIO m, MonadMonitor m)
+      => Entity WalletPayment
+      -> AppT m ()
+    writeOff (Entity key payment) = do
+      now <- liftIO getPOSIXTime
+      -- claimed out of CreationPending by the write itself, so a call,
+      -- which is answering at this moment, either settles the row onto
+      -- its invoice or finds it written off, and never both
+      mwritten <- withDBTransaction "" $ updateWhereCount
+        [ WalletPaymentId ==. key
+        , WalletPaymentStatus ==. CreationPending
+        ]
+        [ WalletPaymentStatus =. Failed
+        , WalletPaymentUpdatedAt =. now
+        ]
+      case mwritten of
+        -- withDBTransaction has logged what went wrong. The row is still
+        -- CreationPending, so the next tick writes it off
+        Nothing -> runLogging $ $(logError)
+          ( "writeOffStaleInvoiceCreations: could not write off the "
+          <> "invoice, which was being created for the account "
+          <> tshow (fromSqlKey (walletPaymentPersonId payment))
+          )
+        -- the call answered and settled the row between the read and the
+        -- write, which is the invoice being recorded after all
+        Just claimed | claimed /= (1 :: Int64) -> return ()
+        Just _ -> runLogging $ $(logError)
+          ( "writeOffStaleInvoiceCreations: an invoice of "
+          <> tshow (unSats (walletPaymentAmountSats payment))
+          <> " sats was being created for the account "
+          <> tshow (fromSqlKey (walletPaymentPersonId payment))
+          <> " and was never recorded. Either the call never reached the "
+          <> "wallet, and there is no invoice and nothing is owed, or the "
+          <> "wallet made one and the answer was lost -- in which case a "
+          <> "payment of it needs crediting by hand. Which it is can only "
+          <> "be read at the wallet. It was asked for at "
+          <> tshow (walletPaymentCreatedAt payment)
+          <> maybe "" (\madeAt-> " at the wallet " <> madeAt)
+               (walletPaymentMadeAtWallet payment)
+          <> maybe "" (\note-> " with the note " <> tshow note)
+               (walletPaymentNote payment)
           )
