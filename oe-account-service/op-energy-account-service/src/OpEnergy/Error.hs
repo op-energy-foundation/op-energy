@@ -16,6 +16,7 @@ module OpEnergy.Error
   , walletAPIError
   , walletUnreachable
   , walletPaymentNotMade
+  , invoiceCreationWrittenOff
 
   , authenticationFailure
   , accountNotFound
@@ -136,6 +137,12 @@ data InternalError
   | DBQueryError
   | WalletUnreachable
   | WalletPaymentNotMade
+  | InvoiceCreationWrittenOff Text
+    -- ^ the wallet answered with an invoice after the row, which was
+    -- written for it, had been written off, so there is nothing left to
+    -- record the invoice onto. It carries the payment hash, so the invoice
+    -- can be found at the wallet: this service's own fault rather than the
+    -- wallet's, which answered as it should
 instance Show InternalError where
   show WalletUnreachable = "the wallet could not be reached"
   show WalletPaymentNotMade = "the wallet could not pay the invoice"
@@ -143,6 +150,10 @@ instance Show InternalError where
   show LatestConfirmedBlockMissing = "latest confirmed block hasn't been received yet"
   show LatestUnconfirmedBlockHeightMissing = "latest unconfirmed block hasn't been received yet"
   show (Unspecified description) = "Internal error: " ++ Text.unpack description
+  show (InvoiceCreationWrittenOff paymentHash) =
+    "an invoice was created after its row had been written off, so a \
+    \payment of it needs crediting by hand. Its payment hash is "
+    ++ Text.unpack paymentHash
 
 data Error
   = BadRequest BadRequestError
@@ -183,6 +194,19 @@ walletUnreachable = CallstackError "" $! Internal WalletUnreachable
 -- | the wallet says it did not pay the invoice it was given
 walletPaymentNotMade :: CallstackError
 walletPaymentNotMade = CallstackError "" $! Internal WalletPaymentNotMade
+
+-- | the wallet made an invoice this service has no row left to record it
+-- onto, as the row was written off before the answer came.
+--
+-- Internal rather than WalletAPI: the wallet answered with the invoice it
+-- was asked for, and what went wrong is on this side of the call
+--
+-- Example:
+--
+-- > invoiceCreationWrittenOff (unPaymentHash paymentHashV)
+invoiceCreationWrittenOff :: Text -> CallstackError
+invoiceCreationWrittenOff =
+  CallstackError "" . Internal . InvoiceCreationWrittenOff
 
 authenticationFailure :: CallstackError
 authenticationFailure = CallstackError "" $! BadRequest AuthenticationFailure

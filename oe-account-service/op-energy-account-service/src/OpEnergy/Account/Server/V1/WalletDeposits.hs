@@ -25,12 +25,13 @@ import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (runExceptT, throwE)
 import           Control.Monad.Trans.Reader (ReaderT, ask)
 import           Data.Int (Int64)
+import           Data.Text.Show (tshow)
 import           Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import           Prometheus (MonadMonitor)
 
 import           Database.Persist
 import           Database.Persist.Sql
-                 ( SqlBackend, transactionUndo, updateWhereCount
+                 ( SqlBackend, fromSqlKey, transactionUndo, updateWhereCount
                  )
 
 import           Data.OpEnergy.Account.API.V1.Sats (Sats(..))
@@ -89,7 +90,7 @@ creditDepositOnceTx personKey paymentHash now = runExceptT $ do
   -- records the second it happened in, so a second read can not tell two
   -- of them apart
   mwaiting <- lift $ selectFirst
-    [ WalletPaymentPaymentHash ==. paymentHash
+    [ WalletPaymentPaymentHash ==. Just paymentHash
     -- with the account, so this names the one row, which
     -- UniqueWalletPaymentHashPersonDirection makes unique
     , WalletPaymentPersonId ==. personKey
@@ -172,6 +173,12 @@ creditWaitingDeposits =
       [ WalletPaymentDirection ==. Incoming
       , WalletPaymentStatus ==. Settled
       , WalletPaymentCreditedAt ==. Nothing
+      -- a payment is credited against its hash, so a row without one can
+      -- not be credited. Only a row, which is still being created, has
+      -- none, and such a row is CreationPending rather than Settled: this
+      -- says so to the reader and to the type checker rather than relying
+      -- on it
+      , WalletPaymentPaymentHash !=. Nothing
       ]
       [ Asc WalletPaymentUpdatedAt
       , LimitTo (configWalletMaxDepositsPerTick config)
@@ -180,31 +187,51 @@ creditWaitingDeposits =
     Nothing -> return ()
     Just waiting -> mapM_ creditOne waiting
   where
-    creditOne (Entity key payment) = do
-      now <- liftIO getPOSIXTime
-      -- one transaction per payment, so one, which cannot be credited, is
-      -- skipped and the rest of the tick still runs
-      mcredited <- withDBTransaction ""
-        $ creditDepositOnceTx (walletPaymentPersonId payment)
-            (walletPaymentPaymentHash payment) now
-      case mcredited of
-        -- the inner Nothing means somebody else claimed it first, which is
-        -- not news
-        Just (Right _) -> return ()
-        Just (Left err) -> do
-          runLogging $ $(logError)
-            ( "creditWaitingDeposits: a settled payment could not be "
-            <> "credited, needs manual reconciliation: " <> describeError err
-            )
-          sendToBack key now
-        -- the transaction itself failed, which withDBTransaction has
-        -- logged: the payment still needs a hand
+    creditOne
+      :: (MonadIO m, MonadMonitor m)
+      => Entity WalletPayment
+      -> AppT m ()
+    creditOne (Entity key payment) =
+      case walletPaymentPaymentHash payment of
+        -- the read above asks for a hash, so this is unreachable. It is
+        -- answered rather than left out, as a row, which did arrive here
+        -- without one, would otherwise be read again at the head of every
+        -- tick: it is named and sent to the back, like the payments, which
+        -- could not be credited
         Nothing -> do
+          now <- liftIO getPOSIXTime
           runLogging $ $(logError)
-            ( "creditWaitingDeposits: crediting a settled payment failed, "
-            <> "needs manual reconciliation"
+            ( "creditWaitingDeposits: a settled payment carries no payment "
+            <> "hash, so it is left for a hand. Its row is "
+            <> tshow (fromSqlKey key)
             )
           sendToBack key now
+        Just paymentHash -> do
+          now <- liftIO getPOSIXTime
+          -- one transaction per payment, so one, which cannot be
+          -- credited, is skipped and the rest of the tick still runs
+          mcredited <- withDBTransaction ""
+            $ creditDepositOnceTx (walletPaymentPersonId payment)
+                paymentHash now
+          case mcredited of
+            -- the inner Nothing means somebody else claimed it first,
+            -- which is not news
+            Just (Right _) -> return ()
+            Just (Left err) -> do
+              runLogging $ $(logError)
+                ( "creditWaitingDeposits: a settled payment could not be "
+                <> "credited, needs manual reconciliation: "
+                <> describeError err
+                )
+              sendToBack key now
+            -- the transaction itself failed, which withDBTransaction has
+            -- logged: the payment still needs a hand
+            Nothing -> do
+              runLogging $ $(logError)
+                ( "creditWaitingDeposits: crediting a settled payment "
+                <> "failed, needs manual reconciliation"
+                )
+              sendToBack key now
     -- a payment, which could not be credited, keeps its place in the
     -- queue: its transaction was undone, so it is still settled and still
     -- uncredited, and every tick reads the same oldest rows. Enough of

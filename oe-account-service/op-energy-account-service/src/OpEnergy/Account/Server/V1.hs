@@ -40,6 +40,7 @@ import           OpEnergy.Account.Server.V1.WalletRateLimit
                  )
 import           OpEnergy.Account.Server.V1.WalletReconcile
                  ( reconcilePendingPayments
+                 , writeOffStaleInvoiceCreations
                  )
 
 import           Prometheus(MonadMonitor)
@@ -61,11 +62,14 @@ accountServer
 -- run whatever the wallet is doing
 schedulerIteration :: (MonadIO m, MonadMonitor m) => AppT m ()
 schedulerIteration = do
-  -- the two cheap steps come first: reconcilePendingPayments calls the
-  -- wallet once per payment and a wallet, which answers slowly, would
-  -- otherwise hold up crediting the deposits, which are already settled
+  -- the steps, which only touch the DB, come first:
+  -- reconcilePendingPayments calls the wallet once per payment and a
+  -- wallet, which answers slowly, would otherwise hold up both writing
+  -- off the invoices, which were never recorded, and crediting the
+  -- deposits, which are already settled
   forgetSpentPayAttempts
   dropStaleInvoiceSlots
+  writeOffStaleInvoiceCreations
   creditWaitingDeposits
   reconcilePendingPayments
 

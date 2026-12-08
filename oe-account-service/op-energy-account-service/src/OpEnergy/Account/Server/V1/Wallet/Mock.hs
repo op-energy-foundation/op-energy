@@ -9,10 +9,14 @@
  - lightning.
  -}
 {-# LANGUAGE OverloadedStrings          #-}
+-- the guard, which binds the hash of a payable invoice, is a pattern
+-- guard, and -Wall refuses one without this
+{-# LANGUAGE PatternGuards              #-}
 {-# LANGUAGE ScopedTypeVariables        #-}
 module OpEnergy.Account.Server.V1.Wallet.Mock
   ( mockWalletBackend
   , invoiceIsPayable
+  , payableInvoiceHash
   ) where
 
 import qualified Crypto.Hash.SHA256 as SHA256
@@ -106,8 +110,8 @@ createInvoice pool params = do
     , walletPaymentStatus = Pending
     , walletPaymentAmountSats = amount
     , walletPaymentFeeSats = Sats 0
-    , walletPaymentPaymentHash = paymentHashV
-    , walletPaymentInvoice = invoiceV
+    , walletPaymentPaymentHash = Just paymentHashV
+    , walletPaymentInvoice = Just invoiceV
     , walletPaymentNote = createInvoiceNote params
     , walletPaymentExpiresAt = Just expiresAt
     , walletPaymentCreditedAt = Nothing
@@ -144,6 +148,19 @@ invoiceIsPayable now payment =
   walletPaymentStatus payment == Pending
     && maybe True (>= now) (walletPaymentExpiresAt payment)
 
+-- | the hash of an invoice, which can be paid right now, and 'Nothing'
+-- for one, which can not.
+--
+-- The hash of an invoice is the wallet's answer, so a row, which is still
+-- being created, carries none. Such a row is not payable either -- it is
+-- CreationPending rather than Pending -- so answering the hash and
+-- answering whether it is payable are one question. Asking it once gives
+-- the payable branch the hash it needs to report what it paid
+payableInvoiceHash :: POSIXTime -> WalletPayment -> Maybe PaymentHash
+payableInvoiceHash now payment
+  | invoiceIsPayable now payment = walletPaymentPaymentHash payment
+  | otherwise = Nothing
+
 -- | an invoice this service issued is known by its own row; anything else
 -- can not be read without a node
 resolveInvoice
@@ -155,14 +172,14 @@ resolveInvoice pool asker invoiceV = do
   now <- getPOSIXTime
   (mours, mpaidByAsker) <- flip runSqlPersistMPool pool $ do
     ours <- selectFirst
-      [ WalletPaymentInvoice ==. invoiceV
+      [ WalletPaymentInvoice ==. Just invoiceV
       , WalletPaymentDirection ==. Incoming
       ]
       [ Desc WalletPaymentId ]
     -- scoped to the account, which asked: what another account has paid is
     -- not something this backend answers
     paidByAsker <- selectFirst
-      [ WalletPaymentInvoice ==. invoiceV
+      [ WalletPaymentInvoice ==. Just invoiceV
       , WalletPaymentDirection ==. Outgoing
       , WalletPaymentPersonId ==. asker
       ]
@@ -226,7 +243,7 @@ payInvoiceOrThrow pool params = do
       invoiceV = payInvoiceBolt11 params
       now = payInvoiceNow params
   mours <- flip runSqlPersistMPool pool $ selectFirst
-    [ WalletPaymentInvoice ==. invoiceV
+    [ WalletPaymentInvoice ==. Just invoiceV
     , WalletPaymentDirection ==. Incoming
     ]
     [ Desc WalletPaymentId ]
@@ -234,9 +251,7 @@ payInvoiceOrThrow pool params = do
     Just (Entity key payment)
       | walletPaymentPersonId payment == payer ->
           return $! Left walletSelfPaymentNotAllowed
-      | not (invoiceIsPayable now payment) ->
-          return $! Left walletInvoiceNotFound
-      | otherwise -> do
+      | Just ourHash <- payableInvoiceHash now payment -> do
           let amount = walletPaymentAmountSats payment
           -- the balance moves in the transaction, which settles the
           -- invoice, so the two are recorded together or not at all. No
@@ -267,9 +282,8 @@ payInvoiceOrThrow pool params = do
                       , walletPaymentStatus = Settled
                       , walletPaymentAmountSats = amount
                       , walletPaymentFeeSats = Sats 0
-                      , walletPaymentPaymentHash =
-                          walletPaymentPaymentHash payment
-                      , walletPaymentInvoice = invoiceV
+                      , walletPaymentPaymentHash = Just ourHash
+                      , walletPaymentInvoice = Just invoiceV
                       , walletPaymentNote = walletPaymentNote payment
                       , walletPaymentExpiresAt = Nothing
                       , walletPaymentCreditedAt = Nothing
@@ -280,8 +294,7 @@ payInvoiceOrThrow pool params = do
                       , walletPaymentUpdatedAt = now
                       }
                     return $! Right $! PaidInvoice
-                      { paidInvoicePaymentHash =
-                          walletPaymentPaymentHash payment
+                      { paidInvoicePaymentHash = ourHash
                       , paidInvoiceBalanceAfter = balanceAfter
                       , paidInvoiceAmountSats = amount
                       , paidInvoiceFeeSats = Sats 0
@@ -289,6 +302,10 @@ payInvoiceOrThrow pool params = do
                       , paidInvoiceRecipientPersonId =
                           Just (walletPaymentPersonId payment)
                       }
+      -- the row is this service's own invoice, and it can not be paid:
+      -- it has been paid already, its expiry has passed, or it is still
+      -- being created and has no invoice to pay yet
+      | otherwise -> return $! Left walletInvoiceNotFound
     Nothing -> do
       -- scoped to the payer, as this wallet can only honestly answer for
       -- what this account has paid: a node refuses an invoice anyone has
@@ -298,7 +315,7 @@ payInvoiceOrThrow pool params = do
       -- string for the smallest allowed amount, leave a row, which refused
       -- that string to everybody else
       malreadyPaid <- flip runSqlPersistMPool pool $ selectFirst
-        [ WalletPaymentInvoice ==. invoiceV
+        [ WalletPaymentInvoice ==. Just invoiceV
         , WalletPaymentDirection ==. Outgoing
         , WalletPaymentPersonId ==. payer
         ]
@@ -331,8 +348,8 @@ payInvoiceOrThrow pool params = do
                   , walletPaymentStatus = Settled
                   , walletPaymentAmountSats = amount
                   , walletPaymentFeeSats = Sats 0
-                  , walletPaymentPaymentHash = paymentHashV
-                  , walletPaymentInvoice = invoiceV
+                  , walletPaymentPaymentHash = Just paymentHashV
+                  , walletPaymentInvoice = Just invoiceV
                   , walletPaymentNote = Nothing
                   , walletPaymentExpiresAt = Nothing
                   , walletPaymentCreditedAt = Nothing
@@ -376,7 +393,7 @@ settleInvoice
 settleInvoice pool personKey paymentHashV = do
   mpayment <- flip runSqlPersistMPool pool
     $ selectFirst
-      [ WalletPaymentPaymentHash ==. paymentHashV
+      [ WalletPaymentPaymentHash ==. Just paymentHashV
       , WalletPaymentPersonId ==. personKey
       , WalletPaymentDirection ==. Incoming
       ]

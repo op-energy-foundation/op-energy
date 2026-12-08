@@ -85,11 +85,13 @@ createInvoice token (CreateInvoiceRequest requestAmountSats requestNote) =
   -- not counted: it is no longer asked about and the account would
   -- otherwise be left unable to ask to be paid
   -- the slot is taken before the wallet is asked, and stands for the
-  -- asking: counting the invoices, which are already written down, counts
-  -- nothing about the calls, which are in flight, so a burst of requests
+  -- asking: the call does write a row of its own before it asks, but that
+  -- row is CreationPending rather than Pending, and what is counted here
+  -- is the invoices, which are waiting to be paid. So a burst of requests
   -- would all read the same count and all go on to make an invoice. The
   -- limit can only be held here -- refusing one, which the wallet has
-  -- already made, would leave it payable with no row to credit against.
+  -- already made, would leave it payable while the account was told it
+  -- was refused.
   -- See OpEnergy.Account.Server.V1.WalletInvoiceReservation
   mslot <- exceptTMaybeT dbQueryError $ withDBTransaction ""
     $ claimInvoiceSlotTx

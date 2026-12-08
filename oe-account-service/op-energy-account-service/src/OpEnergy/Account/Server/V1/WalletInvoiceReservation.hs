@@ -1,18 +1,24 @@
 {-- | This module defines the WalletInvoiceReservation entity: one row per
  - invoice, which is being created right now.
  -
- - An account may have only so many invoices waiting at once. The invoice
- - itself is made at the wallet before there is anything to count: the
- - wallet is asked, it answers with the hash and the invoice string, and
- - only then is the payment written down. Counting the payments alone
- - therefore says nothing about the calls, which are still in flight, so a
- - burst of requests all read the same count and all go on to make one.
+ - An account may have only so many invoices waiting at once. A call, which
+ - is making one, does have a row of its own -- it is written before the
+ - wallet is asked -- but that row is CreationPending rather than Pending,
+ - and the count below asks for the invoices, which are waiting to be paid.
+ - Counting the payments alone therefore says nothing about the calls,
+ - which are still in flight, so a burst of requests all read the same
+ - count and all go on to make one.
+ -
+ - The two are kept apart on purpose. A CreationPending row stands for an
+ - invoice, which may not exist: the wallet has not answered yet, and the
+ - row is there so an answer, which is lost, leaves something to find. The
+ - limit is about the invoices an account can have outstanding against it,
+ - which is a different question, so it is held by a slot of its own.
  -
  - The limit can only be held before the wallet is asked. Holding it
  - afterwards would mean refusing an invoice, which the wallet has already
- - made: it would stay payable with no row to credit against, and sats paid
- - to it would arrive with nobody to give them to. That is worse than the
- - burst it would prevent.
+ - made: it would stay payable, and the account would be told it was
+ - refused. That is worse than the burst it would prevent.
  -
  - So a reservation stands for one call, which is in flight. It is taken in
  - the same transaction, which counts, and the account's row is locked
