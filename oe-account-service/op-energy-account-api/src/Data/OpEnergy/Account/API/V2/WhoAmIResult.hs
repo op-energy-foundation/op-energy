@@ -29,11 +29,15 @@ import           Data.OpEnergy.Account.API.V2.PersonRole
 
 -- | resolves an account token to the account's stable cross-service
 -- identity (personUUID), current display name, current sandbox wallet
--- balance, and what the account is allowed to do
+-- balance, how much of that balance is free sats, and what the account is
+-- allowed to do
 data WhoAmIResult = WhoAmIResult
   { personUUID   :: UUID Person
   , displayName  :: DisplayName
   , balance      :: Sats
+  , freeSats     :: Sats
+    -- ^ how much of 'balance' was given rather than paid in: it can be
+    -- staked, and can be won and lost, but can never be withdrawn
   , role         :: PersonRole
     -- ^ what this account may do beyond acting for itself. Carried here so
     -- a service, which already resolves a token, learns it without a
@@ -43,11 +47,12 @@ data WhoAmIResult = WhoAmIResult
 
 defaultWhoAmIResult :: WhoAmIResult
 defaultWhoAmIResult =
-  WhoAmIResult defaultUUID defaultDisplayName (Sats 300000) defaultPersonRole
+  WhoAmIResult defaultUUID defaultDisplayName (Sats 300000) (Sats 300000)
+    defaultPersonRole
 
 instance ToJSON WhoAmIResult
--- | written out rather than derived, so that a reply without @role@ still
--- reads.
+-- | written out rather than derived, so that a reply without @role@ or
+-- @freeSats@ still reads.
 --
 -- The two services are deployed as separate units and are restarted one
 -- after the other, so for the moment between them an offer service, which
@@ -57,11 +62,17 @@ instance ToJSON WhoAmIResult
 -- 'defaultPersonRole', which is the plain account: a moderator seen as
 -- one for a second is a control, which does not appear, where the other
 -- way round would be a control, which should not have
+--
+-- @freeSats@ reads the same way, as 'Sats' 0: an account service, which
+-- does not have the pockets yet, has no sats, which were given rather than
+-- paid in, so none of the balance it reports is free. That is what the
+-- field meant before the pockets existed
 instance FromJSON WhoAmIResult where
   parseJSON = withObject "WhoAmIResult" $ \v -> WhoAmIResult
     <$> v .: "personUUID"
     <*> v .: "displayName"
     <*> v .: "balance"
+    <*> v .:? "freeSats" .!= Sats 0
     <*> v .:? "role" .!= defaultPersonRole
 instance ToSchema WhoAmIResult where
   declareNamedSchema proxy = genericDeclareNamedSchema defaultSchemaOptions proxy

@@ -29,6 +29,9 @@ import           OpEnergy.Account.Server.V1.Class
                  )
 import           OpEnergy.Account.Server.V1.AccountService
 import           OpEnergy.Account.Server.V1.Config (Config(..))
+import           OpEnergy.Account.Server.V1.FreeSatsCheck
+                 ( checkFreeSatsAddUp
+                 )
 import           OpEnergy.Account.Server.V1.WalletDeposits
                  ( creditWaitingDeposits
                  )
@@ -71,6 +74,9 @@ schedulerIteration = do
   dropStaleInvoiceSlots
   writeOffStaleInvoiceCreations
   creditWaitingDeposits
+  -- reads every account, so it keeps its own interval and most ticks
+  -- only read the time it last ran
+  checkFreeSatsAddUp
   reconcilePendingPayments
 
 -- | deletes the slots, which were taken for an invoice, which was being

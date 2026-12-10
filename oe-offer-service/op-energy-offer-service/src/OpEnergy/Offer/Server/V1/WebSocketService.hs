@@ -270,7 +270,8 @@ authenticate
 authenticate state accountLock personV token = runAppT state $ do
   eperson <- AccountClient.verifyAccountToken token
   case eperson of
-    Right (AccountV2.WhoAmIResult personUUIDV _displayName _balance _role) ->
+    Right (AccountV2.WhoAmIResult personUUIDV _displayName _balance
+            _freeSats _role) ->
       liftIO $ setAccount (Just personUUIDV)
     Left err -> do
       liftIO $ setAccount Nothing

@@ -108,8 +108,12 @@ refundAndCloseOffer offerId newStatus now =
     Just offerVal -> do
       let unfilled = fromNatural (offerTotalContracts offerVal - offerMatchedCount offerVal)
           refundAmount = offerMakerStakeSats offerVal * fromIntegral unfilled
-      ecredited <- lift $ AccountClient.creditBalance (offerPersonUUID offerVal)
-        (Sats refundAmount) Refund (Just (offerReference offerId))
+      -- the whole of it is stake coming back, into the pocket which paid
+      -- for it
+      ecredited <- lift
+        $ AccountClient.creditBalance (offerPersonUUID offerVal)
+          (Sats refundAmount) (Sats refundAmount) (offerFundsKind offerVal)
+          Refund (Just (offerReference offerId))
       case ecredited of
         Right _ -> return ()
         Left err -> lift $ runLogging $ $(logError)

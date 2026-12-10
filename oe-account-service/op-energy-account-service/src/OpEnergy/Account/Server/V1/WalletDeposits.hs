@@ -45,6 +45,9 @@ import           Data.OpEnergy.Account.API.V2.NotificationText
                  )
 import           Data.OpEnergy.Account.API.V2.PaymentHash (PaymentHash(..))
 
+import           Data.OpEnergy.Account.API.V2.FundsKind
+                 ( FundsKind(..)
+                 )
 import           OpEnergy.Account.Server.V1.Class
                  ( AppT, State(..), profile, runLogging, withDBTransaction
                  )
@@ -54,7 +57,8 @@ import           OpEnergy.Account.Server.V1.Notification
                  )
 import           OpEnergy.Account.Server.V1.Person (PersonId)
 import           OpEnergy.Account.Server.V1.LedgerEntry
-                 ( LedgerDirection(..), adjustBalanceTx, ledgerReference
+                 ( LedgerDirection(..), adjustBalanceTx
+                 , ledgerReference
                  )
 import           OpEnergy.Account.Server.V1.WalletPayment
 import           OpEnergy.Error
@@ -120,8 +124,10 @@ creditDepositOnceTx personKey paymentHash now = runExceptT $ do
             (walletPaymentPersonId payment)
             Credit
             (walletPaymentAmountSats payment)
+            RealSats
             Deposit
             (Just (ledgerReference "payment" (unPaymentHash paymentHash)))
+            Nothing
             now
           case ebalance of
             -- the claim goes back with it, so the payment stays waiting
