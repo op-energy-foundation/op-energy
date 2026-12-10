@@ -19,10 +19,11 @@ module OpEnergy.Account.Server.V1.WalletDeposits
   , creditWaitingDeposits
   ) where
 
+import           Control.Monad (when)
 import           Control.Monad.IO.Class (MonadIO, liftIO)
 import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans (lift)
-import           Control.Monad.Trans.Except (runExceptT, throwE)
+import           Control.Monad.Trans.Except (runExceptT)
 import           Control.Monad.Trans.Reader (ReaderT, ask)
 import           Data.Int (Int64)
 import           Data.Text.Show (tshow)
@@ -59,6 +60,7 @@ import           OpEnergy.Account.Server.V1.LedgerEntry
 import           OpEnergy.Account.Server.V1.WalletPayment
 import           OpEnergy.Error
                  ( CallstackError, describeError
+                 , catchBreakT, breakT, failT
                  )
 
 -- | credits the account of an incoming payment, unless it has been credited
@@ -83,7 +85,7 @@ creditDepositOnceTx
   -> PaymentHash
   -> POSIXTime
   -> ReaderT SqlBackend m (Either CallstackError (Maybe Sats))
-creditDepositOnceTx personKey paymentHash now = runExceptT $ do
+creditDepositOnceTx personKey paymentHash now = runExceptT $ catchBreakT $ do
   -- the row is read before it is claimed and the claim names its id, so
   -- what is credited is the row, which was claimed. Deriving it again
   -- from the hash afterwards would not: a payment, which is credited,
@@ -101,47 +103,48 @@ creditDepositOnceTx personKey paymentHash now = runExceptT $ do
     , WalletPaymentCreditedAt ==. Nothing
     ]
     []
-  case mwaiting of
-    Nothing -> return Nothing
-    Just (Entity key payment) -> do
-      claimed <- lift $ updateWhereCount
-        [ WalletPaymentId ==. key
-        , WalletPaymentCreditedAt ==. Nothing
-        ]
-        [ WalletPaymentCreditedAt =. Just now
-        , WalletPaymentUpdatedAt =. now
-        ]
-      if claimed /= (1 :: Int64)
-        -- another caller claimed it between the read and the write, and
-        -- it is that caller, which credits it
-        then return Nothing
-        else do
-          ebalance <- lift $ adjustBalanceTx
-            (walletPaymentPersonId payment)
-            Credit
-            (walletPaymentAmountSats payment)
-            Deposit
-            (Just (ledgerReference "payment" (unPaymentHash paymentHash)))
-            now
-          case ebalance of
-            -- the claim goes back with it, so the payment stays waiting
-            -- and is credited by a later tick. Left marked as credited
-            -- with the balance never moved, nothing would look at it
-            -- again and the sats would be lost to the account
-            Left err -> do
-              lift transactionUndo
-              throwE err
-            Right balance -> do
-              -- told in the same transaction as the credit, so the
-              -- account either has the sats and the telling or has
-              -- neither. The offer service's notifications cannot be
-              -- written this way -- they are a call to this service --
-              -- but a deposit is credited here, in this database
-              lift $ notifyFundedTx
-                (walletPaymentPersonId payment)
-                (walletPaymentAmountSats payment)
-                now
-              return $! Just balance
+  -- nothing to credit is an answer rather than a failure, and so is
+  -- somebody else having claimed the row: both stop here with Nothing,
+  -- which is what 'breakT' is for. Flat, rather than a case inside an if
+  -- inside a case
+  Entity key payment <- maybe (breakT Nothing) return mwaiting
+  claimed <- lift $ updateWhereCount
+    [ WalletPaymentId ==. key
+    , WalletPaymentCreditedAt ==. Nothing
+    ]
+    [ WalletPaymentCreditedAt =. Just now
+    , WalletPaymentUpdatedAt =. now
+    ]
+  -- another caller claimed it between the read and the write, and it is
+  -- that caller, which credits it
+  when (claimed /= (1 :: Int64)) $ breakT Nothing
+  ebalance <- lift $ adjustBalanceTx
+    (walletPaymentPersonId payment)
+    Credit
+    (walletPaymentAmountSats payment)
+    Deposit
+    (Just (ledgerReference "payment" (unPaymentHash paymentHash)))
+    now
+  -- the claim goes back with it, so the payment stays waiting and is
+  -- credited by a later tick. Left marked as credited with the balance
+  -- never moved, nothing would look at it again and the sats would be
+  -- lost to the account
+  balance <- either
+    (\err-> do
+        lift transactionUndo
+        failT err
+    )
+    return
+    ebalance
+  -- told in the same transaction as the credit, so the account either has
+  -- the sats and the telling or has neither. The offer service's
+  -- notifications cannot be written this way -- they are a call to this
+  -- service -- but a deposit is credited here, in this database
+  lift $ notifyFundedTx
+    (walletPaymentPersonId payment)
+    (walletPaymentAmountSats payment)
+    now
+  return $! Just balance
 
 -- | credits the incoming payments, which are settled and not yet credited.
 -- Run from the scheduler.

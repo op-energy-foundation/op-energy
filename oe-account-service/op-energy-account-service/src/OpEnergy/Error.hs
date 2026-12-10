@@ -3,6 +3,9 @@
 module OpEnergy.Error
   ( eitherThrowJSON
   , runExceptPrefixT
+  , catchBreakT
+  , breakT
+  , failT
   , eitherException
   , CallstackError
   , describeError
@@ -54,7 +57,7 @@ import           Data.Text(Text)
 import qualified Data.Text as Text
 
 import           Control.Monad.Error.Class(MonadError)
-import           Control.Monad.Trans.Except(ExceptT, runExceptT)
+import           Control.Monad.Trans.Except(ExceptT(..), runExceptT, throwE)
 import           Control.Exception.Safe (SomeException)
 import qualified Control.Exception.Safe as E
 
@@ -353,6 +356,45 @@ runExceptPrefixT prefix payload = do
     )
     Right
     eret
+
+-- | runs a block, which may stop early with an answer rather than with an
+-- error, and gives the answer back as a success.
+--
+-- The error of such a block is @Either CallstackError r@: 'failT' carries a
+-- real failure and 'breakT' carries an answer, which the rest of the block
+-- has nothing left to add to. It is the way out of a chain of nested
+-- @case@ and @if@, where every branch, which is not the happy one, only
+-- says "this is the answer, stop here".
+--
+-- Example:
+--
+-- @
+-- runExceptT $ catchBreakT $ do
+--   claimed <- lift $ updateWhereCount ...
+--   when (claimed \/= 1) $ breakT Nothing   -- somebody else claimed it
+--   ebalance <- lift $ adjustBalanceTx ...
+--   either failT (return . Just) ebalance
+-- @
+catchBreakT
+  :: Monad m
+  => ExceptT (Either CallstackError r) m r
+  -> ExceptT CallstackError m r
+catchBreakT payload = ExceptT $! do
+  eret <- runExceptT payload
+  -- a break is already an @Either CallstackError r@ and passes through as
+  -- it is, a plain success is wrapped: so the only Left, which comes out
+  -- of here, is the one 'failT' put in
+  return $! either id Right eret
+
+-- | stops the block of a 'catchBreakT' with the given answer, which the
+-- caller is given as a success
+breakT :: Monad m => r -> ExceptT (Either CallstackError r) m a
+breakT = throwE . Right
+
+-- | stops the block of a 'catchBreakT' with a real failure, which the
+-- caller is given as an error
+failT :: Monad m => CallstackError -> ExceptT (Either CallstackError r) m a
+failT = throwE . Left
 
 -- | this functions's goal is to handle possible exception into @Either@ type
 -- in order to wrap side-effectful routine into ExceptT transformer
