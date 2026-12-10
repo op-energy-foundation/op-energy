@@ -51,6 +51,8 @@ library
                    , OpEnergy.Account.Server.V1.Config
                    , OpEnergy.Account.Server.V1.DB
                    , OpEnergy.Account.Server.V1.DB.Migrations
+                   , OpEnergy.Account.Server.V1.Logging
+                   , OpEnergy.Account.Server.V1.DBTransaction
                    , OpEnergy.Account.Server.V1.Class
                    , OpEnergy.Account.Server.V1.Metrics
                    , OpEnergy.Account.Server.V1.WebSocketService

@@ -94,6 +94,21 @@ runMetricsServer config metricsV = do
   MVar.putMVar metricsV metrics
   W.run (fromPositive metricsPort) P.metricsApp
 
+-- | times the given action with the histogram of the given name, taken
+-- from the given histograms and made there if it is the first time that
+-- name is seen
+profileM
+  :: ( MonadIO m
+     , P.MonadMonitor m
+     )
+  => Text
+  -> TVar (Map Text P.Histogram)
+  -> m r
+  -> m r
+profileM name histogramsV next = do
+  histogram <- liftIO $ dynamicHistogram histogramsV name
+  P.observeDuration histogram next
+
 dynamicHistogram :: TVar (Map Text P.Histogram) -> Text -> IO P.Histogram
 dynamicHistogram tmap name = do
   map <- STM.atomically $ STM.readTVar tmap

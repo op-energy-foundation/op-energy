@@ -24,8 +24,7 @@ import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import           Data.Int (Int64)
-import           Data.Maybe (isJust)
-import           Data.Pool (Pool)
+import           Data.Maybe (isJust, isNothing)
 import           Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TE
@@ -33,11 +32,15 @@ import           Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import           Data.Word (Word64)
 import qualified System.IO as IO
 
+import           Control.Monad (when)
+import           Control.Monad.IO.Class (liftIO)
+import           Control.Monad.Trans (lift)
+import           Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
+
 import           Database.Persist
 import           Database.Persist.Sql
-                 ( SqlBackend, fromSqlKey, transactionUndo, updateWhereCount
+                 ( fromSqlKey, transactionUndo, updateWhereCount
                  )
-import           Database.Persist.Postgresql (runSqlPersistMPool)
 
 import           Data.OpEnergy.Account.API.V1.Sats (Sats(..))
 import           Data.OpEnergy.Account.API.V2.LedgerReason (LedgerReason(..))
@@ -52,9 +55,14 @@ import           Data.OpEnergy.Account.API.V2.WalletMode (WalletMode(..))
 import           OpEnergy.Account.Server.V1.LedgerEntry
                  ( LedgerDirection(..), adjustBalanceTx
                  )
+import           OpEnergy.Account.Server.V1.DBTransaction
+                 ( DBContext, withDBTransactionEitherIO
+                 , withDBTransactionExceptTIO
+                 )
 import           OpEnergy.Account.Server.V1.Person (PersonId)
 import           OpEnergy.Account.Server.V1.Wallet.Class
 import           OpEnergy.Account.Server.V1.WalletPayment
+import           OpEnergy.ExceptMaybe (exceptTMaybeT)
 import           OpEnergy.Error
                  ( CallstackError, dbQueryError, eitherException
                  , walletAmountRequired
@@ -63,8 +71,8 @@ import           OpEnergy.Error
                  )
 
 -- | wallet backend, which keeps invoices and payments in the given database
-mockWalletBackend :: Pool SqlBackend -> WalletBackend
-mockWalletBackend pool = WalletBackend
+mockWalletBackend :: DBContext -> WalletBackend
+mockWalletBackend ctx = WalletBackend
   { walletKind = WalletModeMock
   -- one name for every mock wallet: they are all the same database, and a
   -- payment made here is recognisable as not having been made at a real
@@ -74,25 +82,25 @@ mockWalletBackend pool = WalletBackend
   -- do both; no sats move over lightning either way
   , walletCanSend = True
   , walletCanReceive = True
-  , walletCreateInvoice = createInvoice pool
-  , walletResolveInvoice = resolveInvoice pool
-  , walletPayInvoice = payInvoice pool
+  , walletCreateInvoice = createInvoice ctx
+  , walletResolveInvoice = resolveInvoice ctx
+  , walletPayInvoice = payInvoice ctx
   -- this backend settles its own payments, so what it would answer is
   -- what the asking service wrote in the first place: there is nothing to
   -- ask it
   , walletReadPayment = Nothing
-  , walletSettleInvoice = Just (settleInvoice pool)
+  , walletSettleInvoice = Just (settleInvoice ctx)
   }
 
 -- | records an invoice, which anyone may settle through the mock's settle
 -- procedure. The invoice is not a payable lightning invoice: no node issued
 -- it, so it is marked as this service's own
 createInvoice
-  :: Pool SqlBackend
+  :: DBContext
   -> CreateInvoiceParams
   -> IO (Either CallstackError CreatedInvoice)
-createInvoice pool params = do
-  entropy <- secureEntropy
+createInvoice ctx params = runExceptT $ do
+  entropy <- liftIO secureEntropy
   let personKey = createInvoicePersonId params
       amount = createInvoiceAmountSats params
       now = createInvoiceNow params
@@ -100,35 +108,38 @@ createInvoice pool params = do
         now + fromIntegral (createInvoiceExpirySecs params)
       paymentHashV = mockPaymentHash personKey amount now entropy
       invoiceV = mockInvoice paymentHashV
-  -- insertUnique rather than insert: a payment hash, which is already
-  -- recorded, would otherwise raise a constraint violation out of this
-  -- procedure as an exception rather than an error value, and answer the
-  -- request with a bare 500
-  minserted <- flip runSqlPersistMPool pool $ insertUnique $ WalletPayment
-    { walletPaymentPersonId = personKey
-    , walletPaymentDirection = Incoming
-    , walletPaymentStatus = Pending
-    , walletPaymentAmountSats = amount
-    , walletPaymentFeeSats = Sats 0
-    , walletPaymentPaymentHash = Just paymentHashV
-    , walletPaymentInvoice = Just invoiceV
-    , walletPaymentNote = createInvoiceNote params
-    , walletPaymentExpiresAt = Just expiresAt
-    , walletPaymentCreditedAt = Nothing
-    , walletPaymentMadeAtWallet = Just mockWalletIdentity
-    , walletPaymentUnknownSince = Nothing
-    , walletPaymentCheckingId = Nothing
-    , walletPaymentCreatedAt = now
-    , walletPaymentUpdatedAt = now
-    }
-  return $! case minserted of
-    Nothing -> Left walletInvoiceAlreadyPaid
-    Just _ -> Right $! CreatedInvoice
-      { createdInvoicePaymentHash = paymentHashV
-      , createdInvoiceBolt11 = invoiceV
-      , createdInvoiceAmountSats = amount
-      , createdInvoiceExpiresAt = expiresAt
+  -- insertUnique rather than insert: it is what tells a payment hash,
+  -- which is already recorded, apart from a query, which failed. An
+  -- insert would raise a constraint violation for it, and the transaction
+  -- wrapper reports that as the generic dbQueryError, while the answer
+  -- this backend owes is that the invoice is already there
+  minserted <- withDBTransactionExceptTIO ctx "createInvoice"
+    $ lift
+    $ insertUnique
+    $ WalletPayment
+      { walletPaymentPersonId = personKey
+      , walletPaymentDirection = Incoming
+      , walletPaymentStatus = Pending
+      , walletPaymentAmountSats = amount
+      , walletPaymentFeeSats = Sats 0
+      , walletPaymentPaymentHash = Just paymentHashV
+      , walletPaymentInvoice = Just invoiceV
+      , walletPaymentNote = createInvoiceNote params
+      , walletPaymentExpiresAt = Just expiresAt
+      , walletPaymentCreditedAt = Nothing
+      , walletPaymentMadeAtWallet = Just mockWalletIdentity
+      , walletPaymentUnknownSince = Nothing
+      , walletPaymentCheckingId = Nothing
+      , walletPaymentCreatedAt = now
+      , walletPaymentUpdatedAt = now
       }
+  _ <- exceptTMaybeT walletInvoiceAlreadyPaid $! return minserted
+  return $! CreatedInvoice
+    { createdInvoicePaymentHash = paymentHashV
+    , createdInvoiceBolt11 = invoiceV
+    , createdInvoiceAmountSats = amount
+    , createdInvoiceExpiresAt = expiresAt
+    }
 
 -- | the name this backend records against the payments it makes
 mockWalletIdentity :: Text
@@ -164,29 +175,31 @@ payableInvoiceHash now payment
 -- | an invoice this service issued is known by its own row; anything else
 -- can not be read without a node
 resolveInvoice
-  :: Pool SqlBackend
+  :: DBContext
   -> PersonId
   -> Bolt11Invoice
   -> IO (Either CallstackError (Maybe ResolvedInvoice))
-resolveInvoice pool asker invoiceV = do
-  now <- getPOSIXTime
-  (mours, mpaidByAsker) <- flip runSqlPersistMPool pool $ do
-    ours <- selectFirst
-      [ WalletPaymentInvoice ==. Just invoiceV
-      , WalletPaymentDirection ==. Incoming
-      ]
-      [ Desc WalletPaymentId ]
-    -- scoped to the account, which asked: what another account has paid is
-    -- not something this backend answers
-    paidByAsker <- selectFirst
-      [ WalletPaymentInvoice ==. Just invoiceV
-      , WalletPaymentDirection ==. Outgoing
-      , WalletPaymentPersonId ==. asker
-      ]
-      []
-    return (ours, paidByAsker)
+resolveInvoice ctx asker invoiceV = runExceptT $ do
+  now <- liftIO getPOSIXTime
+  (mours, mpaidByAsker) <- ExceptT
+    $ withDBTransactionEitherIO ctx "resolveInvoice"
+    $ do
+      ours <- selectFirst
+        [ WalletPaymentInvoice ==. Just invoiceV
+        , WalletPaymentDirection ==. Incoming
+        ]
+        [ Desc WalletPaymentId ]
+      -- scoped to the account, which asked: what another account has paid
+      -- is not something this backend answers
+      paidByAsker <- selectFirst
+        [ WalletPaymentInvoice ==. Just invoiceV
+        , WalletPaymentDirection ==. Outgoing
+        , WalletPaymentPersonId ==. asker
+        ]
+        []
+      return (ours, paidByAsker)
   let paidByAsker = isJust mpaidByAsker
-  return $! Right $! case mours of
+  return $! case mours of
     Nothing
       -- not an invoice of this service, but this account has paid it, which
       -- is enough for the caller to refuse it before taking the balance
@@ -210,10 +223,10 @@ resolveInvoice pool asker invoiceV = do
 -- transaction, which records the payment, so a 'Left' leaves the balance
 -- as it was and the caller has nothing to give back
 payInvoice
-  :: Pool SqlBackend
+  :: DBContext
   -> PayInvoiceParams
   -> IO (Either CallstackError PaidInvoice)
-payInvoice pool params =
+payInvoice ctx params =
   -- every way this can fail is reported as an error value, including one,
   -- which would otherwise leave as an exception. The balance moves in the
   -- same transaction as the payment it belongs to, so a failure takes the
@@ -224,88 +237,90 @@ payInvoice pool params =
   -- -- a backend with a node can not assume that and brings its own
   -- answer.
   --
-  -- The exception's own text is deliberately not carried into the error: it
-  -- is a SqlError naming tables and constraints, and the caller is answered
-  -- with whatever this returns. dbQueryError says as much as a client needs,
-  -- and the callstack the handler prepends says which procedure it came from
+  -- Every query below runs through the transaction wrapper, which reports
+  -- a failed one as dbQueryError and logs it, so what is left for this
+  -- guard is the work done outside a transaction: reading the clock and
+  -- the system's random source. Neither carries its text into the error --
+  -- the caller is answered with whatever this returns -- and the callstack
+  -- the handler prepends says which procedure it came from
   fmap (either (const (Left dbQueryError)) id)
-    $ eitherException $ payInvoiceOrThrow pool params
+    $ eitherException $ payInvoiceOrThrow ctx params
 
 -- | 'payInvoice' without the guard: every failure here is either an error
--- value already or an exception, which 'payInvoice' turns into one
+-- value already or an exception, which 'payInvoice' turns into one.
+--
+-- Each transaction below answers a failed query as an error value of its
+-- own, so the guard in 'payInvoice' covers only the work done outside a
+-- transaction, such as reading the system's random source
 payInvoiceOrThrow
-  :: Pool SqlBackend
+  :: DBContext
   -> PayInvoiceParams
   -> IO (Either CallstackError PaidInvoice)
-payInvoiceOrThrow pool params = do
-  entropy <- secureEntropy
+payInvoiceOrThrow ctx params = runExceptT $ do
+  entropy <- liftIO secureEntropy
   let payer = payInvoicePersonId params
       invoiceV = payInvoiceBolt11 params
       now = payInvoiceNow params
-  mours <- flip runSqlPersistMPool pool $ selectFirst
-    [ WalletPaymentInvoice ==. Just invoiceV
-    , WalletPaymentDirection ==. Incoming
-    ]
-    [ Desc WalletPaymentId ]
+  mours <- ExceptT $ withDBTransactionEitherIO ctx "payInvoiceFindInvoice"
+    $ selectFirst
+      [ WalletPaymentInvoice ==. Just invoiceV
+      , WalletPaymentDirection ==. Incoming
+      ]
+      [ Desc WalletPaymentId ]
   case mours of
     Just (Entity key payment)
       | walletPaymentPersonId payment == payer ->
-          return $! Left walletSelfPaymentNotAllowed
+          throwE walletSelfPaymentNotAllowed
       | Just ourHash <- payableInvoiceHash now payment -> do
           let amount = walletPaymentAmountSats payment
           -- the balance moves in the transaction, which settles the
           -- invoice, so the two are recorded together or not at all. No
           -- reserve is taken: this backend charges no fee
-          flip runSqlPersistMPool pool $ do
-            edebited <- adjustBalanceTx payer Debit amount
+          withDBTransactionExceptTIO ctx "payOwnInvoiceTx" $ do
+            balanceAfter <- ExceptT $ adjustBalanceTx payer Debit amount
               Withdrawal Nothing now
-            case edebited of
-              Left err -> return $! Left err
-              Right balanceAfter -> do
-                settled <- updateWhereCount
-                  [ WalletPaymentId ==. key
-                  , WalletPaymentStatus ==. Pending
-                  ]
-                  [ WalletPaymentStatus =. Settled
-                  , WalletPaymentUpdatedAt =. now
-                  ]
-                if settled /= (1 :: Int64)
-                  then do
-                    transactionUndo
-                    return $! Left walletInvoiceNotFound
-                  else do
-                    -- the payer's side of it, so the sats, which left the
-                    -- account, are in its history
-                    _ <- insertUnique $ WalletPayment
-                      { walletPaymentPersonId = payer
-                      , walletPaymentDirection = Outgoing
-                      , walletPaymentStatus = Settled
-                      , walletPaymentAmountSats = amount
-                      , walletPaymentFeeSats = Sats 0
-                      , walletPaymentPaymentHash = Just ourHash
-                      , walletPaymentInvoice = Just invoiceV
-                      , walletPaymentNote = walletPaymentNote payment
-                      , walletPaymentExpiresAt = Nothing
-                      , walletPaymentCreditedAt = Nothing
-                      , walletPaymentMadeAtWallet = Just mockWalletIdentity
-                      , walletPaymentUnknownSince = Nothing
-                      , walletPaymentCreatedAt = now
-                      , walletPaymentCheckingId = Nothing
-                      , walletPaymentUpdatedAt = now
-                      }
-                    return $! Right $! PaidInvoice
-                      { paidInvoicePaymentHash = ourHash
-                      , paidInvoiceBalanceAfter = balanceAfter
-                      , paidInvoiceAmountSats = amount
-                      , paidInvoiceFeeSats = Sats 0
-                      , paidInvoiceProgress = PaymentSettled
-                      , paidInvoiceRecipientPersonId =
-                          Just (walletPaymentPersonId payment)
-                      }
+            settled <- lift $ updateWhereCount
+              [ WalletPaymentId ==. key
+              , WalletPaymentStatus ==. Pending
+              ]
+              [ WalletPaymentStatus =. Settled
+              , WalletPaymentUpdatedAt =. now
+              ]
+            when (settled /= (1 :: Int64)) $ do
+              lift transactionUndo
+              throwE walletInvoiceNotFound
+            -- the payer's side of it, so the sats, which left the
+            -- account, are in its history
+            _ <- lift $ insertUnique $ WalletPayment
+              { walletPaymentPersonId = payer
+              , walletPaymentDirection = Outgoing
+              , walletPaymentStatus = Settled
+              , walletPaymentAmountSats = amount
+              , walletPaymentFeeSats = Sats 0
+              , walletPaymentPaymentHash = Just ourHash
+              , walletPaymentInvoice = Just invoiceV
+              , walletPaymentNote = walletPaymentNote payment
+              , walletPaymentExpiresAt = Nothing
+              , walletPaymentCreditedAt = Nothing
+              , walletPaymentMadeAtWallet = Just mockWalletIdentity
+              , walletPaymentUnknownSince = Nothing
+              , walletPaymentCreatedAt = now
+              , walletPaymentCheckingId = Nothing
+              , walletPaymentUpdatedAt = now
+              }
+            return $! PaidInvoice
+              { paidInvoicePaymentHash = ourHash
+              , paidInvoiceBalanceAfter = balanceAfter
+              , paidInvoiceAmountSats = amount
+              , paidInvoiceFeeSats = Sats 0
+              , paidInvoiceProgress = PaymentSettled
+              , paidInvoiceRecipientPersonId =
+                  Just (walletPaymentPersonId payment)
+              }
       -- the row is this service's own invoice, and it can not be paid:
       -- it has been paid already, its expiry has passed, or it is still
       -- being created and has no invoice to pay yet
-      | otherwise -> return $! Left walletInvoiceNotFound
+      | otherwise -> throwE walletInvoiceNotFound
     Nothing -> do
       -- scoped to the payer, as this wallet can only honestly answer for
       -- what this account has paid: a node refuses an invoice anyone has
@@ -314,68 +329,64 @@ payInvoiceOrThrow pool params = do
       -- learn that another had paid a given invoice and, by paying any
       -- string for the smallest allowed amount, leave a row, which refused
       -- that string to everybody else
-      malreadyPaid <- flip runSqlPersistMPool pool $ selectFirst
-        [ WalletPaymentInvoice ==. Just invoiceV
-        , WalletPaymentDirection ==. Outgoing
-        , WalletPaymentPersonId ==. payer
-        ]
-        []
-      case (malreadyPaid, payInvoiceAmountSats params) of
-        -- this account has paid this invoice already
-        (Just _, _) -> return $! Left walletInvoiceAlreadyPaid
-        -- an invoice, which this service did not issue, can not be decoded
-        -- without a node, so the amount has to be given and is checked
-        -- against the account's balance by the caller
-        (Nothing, Nothing) -> return $! Left walletAmountRequired
-        (Nothing, Just amount) -> do
-          let paymentHashV = mockPaymentHash payer amount now entropy
-          -- insertUnique rather than insert, as the lookup above and this
-          -- write are separate transactions: two requests, which arrive
-          -- together, both read no row and both reach here, and
-          -- UniqueWalletPaymentPersonDirectionInvoice is what refuses the
-          -- second rather than recording the same invoice as paid twice
-          -- the balance moves in the transaction, which records the
-          -- payment, so neither is ever written without the other
-          flip runSqlPersistMPool pool $ do
-            edebited <- adjustBalanceTx payer Debit amount
-              Withdrawal Nothing now
-            case edebited of
-              Left err -> return $! Left err
-              Right balanceAfter -> do
-                minserted <- insertUnique $ WalletPayment
-                  { walletPaymentPersonId = payer
-                  , walletPaymentDirection = Outgoing
-                  , walletPaymentStatus = Settled
-                  , walletPaymentAmountSats = amount
-                  , walletPaymentFeeSats = Sats 0
-                  , walletPaymentPaymentHash = Just paymentHashV
-                  , walletPaymentInvoice = Just invoiceV
-                  , walletPaymentNote = Nothing
-                  , walletPaymentExpiresAt = Nothing
-                  , walletPaymentCreditedAt = Nothing
-                  , walletPaymentMadeAtWallet = Just mockWalletIdentity
-                  , walletPaymentUnknownSince = Nothing
-                  , walletPaymentCreatedAt = now
-                  , walletPaymentCheckingId = Nothing
-                  , walletPaymentUpdatedAt = now
-                  }
-                case minserted of
-                  -- the payment, which uniqueness refused, is this
-                  -- account's own payment of this invoice, recorded by
-                  -- whichever request got there first, so the caller is
-                  -- told what a second attempt is. The balance it took
-                  -- goes back by undoing the transaction
-                  Nothing -> do
-                    transactionUndo
-                    return $! Left walletInvoiceAlreadyPaid
-                  Just _ -> return $! Right $! PaidInvoice
-                    { paidInvoicePaymentHash = paymentHashV
-                    , paidInvoiceBalanceAfter = balanceAfter
-                    , paidInvoiceAmountSats = amount
-                    , paidInvoiceFeeSats = Sats 0
-                    , paidInvoiceProgress = PaymentSettled
-                    , paidInvoiceRecipientPersonId = Nothing
-                    }
+      malreadyPaid <- ExceptT
+        $ withDBTransactionEitherIO ctx "payInvoiceFindPaid"
+        $ selectFirst
+          [ WalletPaymentInvoice ==. Just invoiceV
+          , WalletPaymentDirection ==. Outgoing
+          , WalletPaymentPersonId ==. payer
+          ]
+          []
+      -- this account has paid this invoice already
+      when (isJust malreadyPaid) $ throwE walletInvoiceAlreadyPaid
+      -- an invoice, which this service did not issue, can not be decoded
+      -- without a node, so the amount has to be given and is checked
+      -- against the account's balance by the caller
+      amount <- exceptTMaybeT walletAmountRequired
+        $! return (payInvoiceAmountSats params)
+      let paymentHashV = mockPaymentHash payer amount now entropy
+      -- insertUnique rather than insert, as the lookup above and this
+      -- write are separate transactions: two requests, which arrive
+      -- together, both read no row and both reach here, and
+      -- UniqueWalletPaymentPersonDirectionInvoice is what refuses the
+      -- second rather than recording the same invoice as paid twice.
+      -- The balance moves in the transaction, which records the payment,
+      -- so neither is ever written without the other
+      withDBTransactionExceptTIO ctx "payForeignInvoiceTx" $ do
+        balanceAfter <- ExceptT $ adjustBalanceTx payer Debit amount
+          Withdrawal Nothing now
+        minserted <- lift $ insertUnique $ WalletPayment
+          { walletPaymentPersonId = payer
+          , walletPaymentDirection = Outgoing
+          , walletPaymentStatus = Settled
+          , walletPaymentAmountSats = amount
+          , walletPaymentFeeSats = Sats 0
+          , walletPaymentPaymentHash = Just paymentHashV
+          , walletPaymentInvoice = Just invoiceV
+          , walletPaymentNote = Nothing
+          , walletPaymentExpiresAt = Nothing
+          , walletPaymentCreditedAt = Nothing
+          , walletPaymentMadeAtWallet = Just mockWalletIdentity
+          , walletPaymentUnknownSince = Nothing
+          , walletPaymentCreatedAt = now
+          , walletPaymentCheckingId = Nothing
+          , walletPaymentUpdatedAt = now
+          }
+        -- the payment, which uniqueness refused, is this account's own
+        -- payment of this invoice, recorded by whichever request got
+        -- there first, so the caller is told what a second attempt is.
+        -- The balance it took goes back by undoing the transaction
+        when (isNothing minserted) $ do
+          lift transactionUndo
+          throwE walletInvoiceAlreadyPaid
+        return $! PaidInvoice
+          { paidInvoicePaymentHash = paymentHashV
+          , paidInvoiceBalanceAfter = balanceAfter
+          , paidInvoiceAmountSats = amount
+          , paidInvoiceFeeSats = Sats 0
+          , paidInvoiceProgress = PaymentSettled
+          , paidInvoiceRecipientPersonId = Nothing
+          }
 
 -- | marks an invoice of the given account paid, as a payer would. Reports
 -- whether this call was the one, which settled it, so its account is
@@ -386,61 +397,64 @@ payInvoiceOrThrow pool params = do
 -- hash of somebody else can not settle their invoice, nor tell the caller
 -- that it exists
 settleInvoice
-  :: Pool SqlBackend
+  :: DBContext
   -> PersonId
   -> PaymentHash
   -> IO (Either CallstackError SettledInvoice)
-settleInvoice pool personKey paymentHashV = do
-  mpayment <- flip runSqlPersistMPool pool
+settleInvoice ctx personKey paymentHashV = runExceptT $ do
+  mpayment <- ExceptT
+    $ withDBTransactionEitherIO ctx "settleInvoiceFindInvoice"
     $ selectFirst
       [ WalletPaymentPaymentHash ==. Just paymentHashV
       , WalletPaymentPersonId ==. personKey
       , WalletPaymentDirection ==. Incoming
       ]
       []
-  case mpayment of
-    Nothing -> return $! Left walletInvoiceNotFound
-    Just (Entity key payment) -> do
-      now <- getPOSIXTime
-      let settled = SettledInvoice
-            { settledInvoicePersonId = walletPaymentPersonId payment
-            , settledInvoicePaymentHash = paymentHashV
-            , settledInvoiceAmountSats = walletPaymentAmountSats payment
-            }
-      if maybe False (/= mockWalletIdentity)
-           (walletPaymentMadeAtWallet payment)
-        -- the row was written by another wallet, which settles elsewhere,
-        -- so this one must not settle it: the mock takes any pending
-        -- invoice of the caller, and an invoice a real wallet issued
-        -- would be credited here without a payment ever arriving, then
-        -- withdrawn through that wallet as real sats. Only reachable
-        -- where two instances share a database, which the config of one
-        -- host cannot see. The mock's own invoices carry this identity
-        -- too, so it is the wallet named, not merely that one is named,
-        -- which decides
-        then return $! Left walletInvoiceNotFound
-        else if walletPaymentStatus payment == Settled
-        -- whether this call was the one, which settled the invoice, is not
-        -- reported: the caller credits from creditedAt, so a settle, whose
-        -- credit was lost after it, still credits when it is retried
-        then return $! Right $! settled
-        else if not (invoiceIsPayable now payment)
-          -- the wallet this stands in for would no longer take a payment
-          -- for an invoice, whose expiry has passed, so neither does this.
-          -- Answering with the invoice settled would say sats arrived,
-          -- while the row stays Pending and nothing is ever credited for
-          -- it, so the caller is told it failed
-          then return $! Left walletInvoiceNotFound
-          else do
-            _ <- flip runSqlPersistMPool pool $ updateWhereCount
-              [ WalletPaymentId ==. key
-              , WalletPaymentPersonId ==. personKey
-              , WalletPaymentStatus ==. Pending
-              ]
-              [ WalletPaymentStatus =. Settled
-              , WalletPaymentUpdatedAt =. now
-              ]
-            return $! Right $! settled
+  (Entity key payment) <- exceptTMaybeT walletInvoiceNotFound
+    $! return mpayment
+  now <- liftIO getPOSIXTime
+  let settled = SettledInvoice
+        { settledInvoicePersonId = walletPaymentPersonId payment
+        , settledInvoicePaymentHash = paymentHashV
+        , settledInvoiceAmountSats = walletPaymentAmountSats payment
+        }
+  -- the row was written by another wallet, which settles elsewhere, so
+  -- this one must not settle it: the mock takes any pending invoice of
+  -- the caller, and an invoice a real wallet issued would be credited
+  -- here without a payment ever arriving, then withdrawn through that
+  -- wallet as real sats. Only reachable where two instances share a
+  -- database, which the config of one host cannot see. The mock's own
+  -- invoices carry this identity too, so it is the wallet named, not
+  -- merely that one is named, which decides
+  when (maybe False (/= mockWalletIdentity) (walletPaymentMadeAtWallet payment))
+    $ throwE walletInvoiceNotFound
+  -- whether this call was the one, which settled the invoice, is not
+  -- reported: the caller credits from creditedAt, so a settle, whose
+  -- credit was lost after it, still credits when it is retried
+  if walletPaymentStatus payment == Settled
+    then return $! settled
+    else do
+      -- the wallet this stands in for would no longer take a payment for
+      -- an invoice, whose expiry has passed, so neither does this.
+      -- Answering with the invoice settled would say sats arrived, while
+      -- the row stays Pending and nothing is ever credited for it, so
+      -- the caller is told it failed
+      when (not (invoiceIsPayable now payment)) $ throwE walletInvoiceNotFound
+      -- the count is not read. A settle, which changed no row, lost a
+      -- race with another settle of the same invoice, and the caller
+      -- credits from creditedAt either way. A failed query, on the other
+      -- hand, leaves the invoice Pending and is reported, so the caller
+      -- does not credit an invoice, which was never settled
+      _ <- ExceptT $ withDBTransactionEitherIO ctx "settleInvoiceTx"
+        $ updateWhereCount
+          [ WalletPaymentId ==. key
+          , WalletPaymentPersonId ==. personKey
+          , WalletPaymentStatus ==. Pending
+          ]
+          [ WalletPaymentStatus =. Settled
+          , WalletPaymentUpdatedAt =. now
+          ]
+      return $! settled
 
 -- | eight bytes from the system's own random source.
 --
