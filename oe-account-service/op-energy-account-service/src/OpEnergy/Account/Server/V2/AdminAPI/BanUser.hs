@@ -20,7 +20,6 @@ module OpEnergy.Account.Server.V2.AdminAPI.BanUser
   ) where
 
 import           Control.Monad (when)
-import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans (lift)
@@ -32,7 +31,7 @@ import qualified Data.ByteString.Short as BS (fromShort)
 import           Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 
-import           Database.Persist.Postgresql
+import           Database.Persist
 import           Servant.API (toQueryParam)
 
 import qualified Data.OpEnergy.Account.API.V1.Account as API
@@ -42,7 +41,9 @@ import           Data.OpEnergy.Account.API.V2.BanUserResult
                  )
 
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, runLogging, profile
+                 , withDBTransactionExceptT
+                 )
 import           OpEnergy.Account.Server.V1.ModerationLog
                  ( ModerationAction(..)
                  , ModerationTarget(..)
@@ -77,19 +78,21 @@ banUser
 banUser targetUUID token =
     let name = "V2.banUser"
     in profile name $ runExceptPrefixT name $ do
-  State{ accountDBPool = pool } <- lift ask
   (Entity _ moderator) <- checkModerator token
   let targetKeyUUID = modelApiUUIDPerson targetUUID
   -- a moderator, who bans their own account, locks themselves out with no
   -- way back, as there is no unban
   when (personUuid moderator == targetKeyUUID) $ throwE cannotBanSelf
-  (Entity targetKey target) <- exceptTMaybeT accountNotFound
-    $ liftIO $ flip runSqlPersistMPool pool
-    $ selectFirst [ PersonUuid ==. targetKeyUUID ] []
-  liftIO $ flip runSqlPersistMPool pool $ do
-    nowUTC <- liftIO getCurrentTime
-    let now = utcTimeToPOSIXSeconds nowUTC
-    update targetKey
+  -- The account is read and banned in one transaction. Read in a
+  -- transaction of its own, the row could be renamed, or banned by
+  -- another moderator, in between, and the log would then name a display
+  -- name the ban never saw. One transaction narrows that window; at READ
+  -- COMMITTED, and without a row lock, it does not close it
+  target <- withDBTransactionExceptT "banUserTx" $ do
+    (Entity targetKey target) <- exceptTMaybeT accountNotFound
+      $ selectFirst [ PersonUuid ==. targetKeyUUID ] []
+    now <- fmap utcTimeToPOSIXSeconds (liftIO getCurrentTime)
+    lift $ update targetKey
       [ PersonBannedAt =. Just now
       -- the token carries this counter and is matched on it, so raising it
       -- revokes every token this account already holds
@@ -102,13 +105,14 @@ banUser targetUUID token =
     -- something happened, which did not. The display name goes in the
     -- details, as it is what a reader of the log recognises an account by
     -- and it can be changed afterwards
-    recordModerationTx
+    lift $ recordModerationTx
       (personUuid moderator)
       BanAccount
       AccountTarget
       (uuidText (personUuid target))
       (Just (toQueryParam (personDisplayName target)))
       now
+    return target
   return $! BanUserResult
     (apiModelUUIDPerson $ personUuid target)
     (personDisplayName target)
