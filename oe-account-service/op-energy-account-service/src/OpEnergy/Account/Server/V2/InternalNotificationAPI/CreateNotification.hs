@@ -17,13 +17,11 @@ module OpEnergy.Account.Server.V2.InternalNotificationAPI.CreateNotification
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans (lift)
-import           Control.Monad.Trans.Except (ExceptT(..), runExceptT)
-import           Control.Monad.Trans.Reader (ask)
+import           Control.Monad.Trans.Except (ExceptT(..))
 import           Data.Text (Text)
 import           Data.Time.Clock (getCurrentTime)
 import           Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import           Database.Persist
-import           Database.Persist.Postgresql (runSqlPersistMPool)
 
 import           Data.OpEnergy.Account.API.V1.UUID (generateRandomUUID)
 import           Data.OpEnergy.Account.API.V2.CreateNotificationRequest
@@ -34,12 +32,15 @@ import           Data.OpEnergy.Account.API.V2.CreateNotificationResult
                  )
 
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), profile, runLogging
+                 ( AppM, profile, runLogging
+                 , withDBTransactionExceptT
                  )
 import           OpEnergy.Account.Server.V1.Notification
 import           OpEnergy.Account.Server.V1.Person
 import           OpEnergy.Account.Server.V2.AccountService.CheckInternalSecret
                  ( checkInternalServiceSecret
+                 , Verified
+                 , InternalSecret(..)
                  )
 import           OpEnergy.Error
                  ( CallstackError, accountNotFound
@@ -76,12 +77,20 @@ createNotification
 createNotification secret request =
     let name = "V2.createNotification"
     in profile name $ runExceptPrefixT name $ do
-  checkInternalServiceSecret secret
-  State{ accountDBPool = pool } <- lift ask
+  verified <- checkInternalServiceSecret (InternalSecret secret)
+  createNotificationVerified verified request
+
+-- | the body of 'createNotification'. It takes the checked secret, so its own
+-- signature says the check has happened.
+createNotificationVerified
+  :: Verified InternalSecret
+  -> CreateNotificationRequest
+  -> ExceptT CallstackError AppM CreateNotificationResult
+createNotificationVerified _verified request = do
   let modelUUID = modelApiUUIDPerson (personUUID request)
   now <- fmap utcTimeToPOSIXSeconds (liftIO getCurrentTime)
   notificationUUID <- liftIO generateRandomUUID
-  ExceptT $ liftIO $ flip runSqlPersistMPool pool $ runExceptT $ do
+  withDBTransactionExceptT "createNotificationTx" $ do
     (Entity key _) <- exceptTMaybeT accountNotFound
       $ selectFirst [ PersonUuid ==. modelUUID ] []
     let row = Notification

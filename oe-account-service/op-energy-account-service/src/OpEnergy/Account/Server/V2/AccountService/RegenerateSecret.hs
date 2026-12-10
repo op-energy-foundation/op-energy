@@ -13,6 +13,7 @@ import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
+import           Control.Monad.Trans.Except (ExceptT(..))
 import           Data.Time.Clock(getCurrentTime)
 import           Data.Time.Clock.POSIX(utcTimeToPOSIXSeconds)
 
@@ -26,7 +27,9 @@ import           Data.OpEnergy.Account.API.V2.AccountSecretResult
 
 import           OpEnergy.Account.Server.V1.Config
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, State(..), runLogging, profile
+                 , withDBTransactionEither
+                 )
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByAccountToken)
 import           OpEnergy.Account.Server.V1.Person
@@ -60,7 +63,6 @@ regenerateSecret token =
                          , configAccountTokenEncryptionPrivateKey =
                              configAccountTokenEncryptionPrivateKey
                          }
-       , accountDBPool = pool
        } <- lift ask
   (Entity personKey _) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
@@ -68,7 +70,7 @@ regenerateSecret token =
   encryptedSecret <- liftIO
     $! encryptSecret configAccountTokenEncryptionPrivateKey secret
   let hashedSecret = API.hashSBS configSalt API.unAccountSecret secret
-  liftIO $! flip runSqlPersistMPool pool $ do
+  _ <- ExceptT $ withDBTransactionEither "regenerateSecretTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
     update personKey
