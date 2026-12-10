@@ -69,7 +69,7 @@ library
                    , OpEnergy.Account.Server.V1.Wallet.Class
                    , OpEnergy.Account.Server.V1.Wallet.Mock
                    , OpEnergy.Account.Server.V1.Wallet.LNBits
-                   , OpEnergy.Account.Server.V1.Wallet.LNBits.Client
+                   , LNBits.Client
                    , OpEnergy.Account.Server.V1.WalletRateLimit
                    , OpEnergy.Account.Server.V1.WalletReconcile
                    , OpEnergy.Account.Server.V2.WalletAPI

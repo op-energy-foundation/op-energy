@@ -51,7 +51,8 @@ import           OpEnergy.Offer.Server.V1.TelegramMessage
                  ( EntityField(..)
                  , markTelegramMessageDeletedTx
                  )
-import qualified OpEnergy.Offer.Server.V1.Telegram.Client as Telegram
+import qualified Telegram.Client as Telegram
+import qualified Telegram.API.Response as Response
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
 import           OpEnergy.Offer.Server.V1.WebSocketService
                  ( publishLiveEvent
@@ -140,7 +141,7 @@ deleteMessage messageIdV token =
   case Telegram.resultOf response of
     Right _ -> return ()
     Left err
-      | tooOldToDelete (Telegram.telegramDescription response) ->
+      | tooOldToDelete (Response.description response) ->
           throwE telegramMessageNotDeletable
       | otherwise -> throwE err
   now <- getCurrentTimeDB

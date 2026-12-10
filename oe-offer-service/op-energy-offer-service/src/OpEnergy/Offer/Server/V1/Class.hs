@@ -35,7 +35,7 @@ import           OpEnergy.Error(CallstackError, dbQueryError)
 import           OpEnergy.Offer.Server.V1.Config
 import           OpEnergy.Offer.Server.V1.Metrics
 import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent)
-import           OpEnergy.Offer.Server.V1.Telegram.Client
+import           Telegram.Client
                  ( newTelegramManager
                  )
 import           Network.HTTP.Client (Manager)

@@ -92,7 +92,7 @@ import           OpEnergy.Account.Server.V1.Wallet.Class
 import           OpEnergy.Account.Server.V1.WalletInvoiceReservation
                  ( lockPersonTx
                  )
-import qualified OpEnergy.Account.Server.V1.Wallet.LNBits.Client
+import qualified LNBits.Client
                  as LNBits
                  ( CreateInvoiceRequest(..), DecodeRequest(..)
                  , DecodedInvoice(..), FeeReserveResponse(..)

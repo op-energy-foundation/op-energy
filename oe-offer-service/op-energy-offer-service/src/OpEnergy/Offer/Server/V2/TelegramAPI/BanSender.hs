@@ -36,7 +36,7 @@ import           OpEnergy.Offer.Server.V1.Config
                  ( Config(..)
                  , TelegramBotToken(..)
                  )
-import qualified OpEnergy.Offer.Server.V1.Telegram.Client as Telegram
+import qualified Telegram.Client as Telegram
 import           OpEnergy.Offer.Server.V2.TelegramAPI.CheckModerator
                  ( checkModerator)
 import           OpEnergy.Error
