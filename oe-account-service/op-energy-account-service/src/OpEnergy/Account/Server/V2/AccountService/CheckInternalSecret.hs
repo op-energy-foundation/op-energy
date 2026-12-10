@@ -6,6 +6,8 @@
 {-# LANGUAGE FlexibleContexts           #-}
 module OpEnergy.Account.Server.V2.AccountService.CheckInternalSecret
   ( checkInternalServiceSecret
+  , Verified
+  , InternalSecret(..)
   ) where
 
 import           Control.Monad (when)
@@ -21,6 +23,20 @@ import           OpEnergy.Account.Server.V1.Class (AppT, State(..))
 
 import           OpEnergy.Error (CallstackError, invalidServiceSecret)
 
+-- | the secret a service presents to another service's internal
+-- endpoints, as it arrived in the X-Internal-Service-Secret header
+newtype InternalSecret = InternalSecret { unInternalSecret :: Text }
+
+-- | a value, which has been checked.
+--
+-- The constructor is not exported, so a @Verified InternalSecret@ can only
+-- come from 'checkInternalServiceSecret'. Taking one as an argument is how
+-- a handler's body states in its own signature that the secret has been
+-- checked; the body is private to its module, so this documents and
+-- localises the precondition rather than guarding against an outside
+-- caller.
+newtype Verified a = Verified a
+
 -- | validates the X-Internal-Service-Secret header against the configured
 -- secret. Uses hash-then-compare to avoid timing side-channels on the raw
 -- secret value.
@@ -31,9 +47,10 @@ import           OpEnergy.Error (CallstackError, invalidServiceSecret)
 -- work.
 checkInternalServiceSecret
   :: Monad m
-  => Text
-  -> ExceptT CallstackError (AppT m) ()
+  => InternalSecret
+  -> ExceptT CallstackError (AppT m) (Verified InternalSecret)
 checkInternalServiceSecret secret = do
   State{ internalServiceSecretHash = expectedHash } <- lift ask
-  let actualHash = SHA256.hash (TE.encodeUtf8 secret)
+  let actualHash = SHA256.hash (TE.encodeUtf8 (unInternalSecret secret))
   when (expectedHash /= actualHash) $ throwE invalidServiceSecret
+  return $! Verified secret
