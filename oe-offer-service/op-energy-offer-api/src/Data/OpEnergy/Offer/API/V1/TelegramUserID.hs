@@ -20,7 +20,6 @@ import           Data.Typeable              (Typeable)
 import           Data.Aeson
 import           Data.Int                   (Int64)
 import           Data.Text                  (Text)
-import qualified Data.Text as Text
 import           Servant.API
                  ( FromHttpApiData(..)
                  , ToHttpApiData(..)
@@ -47,10 +46,10 @@ instance Show TelegramUserID where
 -- | the id telegram would recognise, or the reason it is not one.
 --
 -- telegram numbers accounts from one upward, so nothing it ever issued is
--- named by zero or by a negative. Refused here rather than carried: an id,
--- which names no account, reaches telegram and comes back as a refusal,
--- which reads as the bot not being allowed to ban -- a different thing
--- entirely.
+-- named by zero or by a negative.
+--
+-- Applied to what a caller supplies, in 'FromHttpApiData', and not to what
+-- this service reads back: see the JSON instances below.
 --
 -- Example:
 --
@@ -68,17 +67,24 @@ everifyTelegramUserID raw
 -- wrapper is this service's own and is not something a client has to know
 -- about.
 --
--- Deserialisation verifies, so an id, which no account could have, is
--- refused where it arrives rather than where it is used.
+-- The JSON instances take whatever number they are given. This type is the
+-- sender of a mirrored message as well as the subject of a ban, and the
+-- mirror records the sender telegram named without a second opinion, so a
+-- verifying 'FromJSON' would refuse a feed this service itself had served.
+-- The verification belongs where a caller's own input arrives, which is
+-- 'FromHttpApiData' below.
 instance ToJSON TelegramUserID where
   toJSON (TelegramUserID i) = toJSON i
 instance FromJSON TelegramUserID where
-  parseJSON v = parseJSON v
-    >>= either (fail . Text.unpack) pure . everifyTelegramUserID
+  parseJSON v = TelegramUserID <$> parseJSON v
 instance ToSchema TelegramUserID where
   declareNamedSchema _ = declareNamedSchema (Proxy :: Proxy Int64)
 instance ToParamSchema TelegramUserID where
   toParamSchema _ = toParamSchema (Proxy :: Proxy Int64)
+-- | a path or query, which a caller wrote, so it is verified here: an id,
+-- which names no account, is refused where it arrives rather than reaching
+-- telegram and coming back as a refusal, which reads as the bot not being
+-- allowed to ban
 instance FromHttpApiData TelegramUserID where
   parseQueryParam raw = parseQueryParam raw >>= everifyTelegramUserID
   parseUrlPiece raw = parseUrlPiece raw >>= everifyTelegramUserID
