@@ -1,48 +1,45 @@
-{-- | Typed wrapper for the ids telegram gives chat.
+{-- | Typed wrapper for the id telegram gives a chat.
  -
  - Extracted to its own module, as 'TelegramMessageID' is, so the mirror,
- - the config and the models can each name one without importing the other.
+ - the config and the models can each name one without importing one
+ - another.
  -}
 {-# LANGUAGE DeriveGeneric              #-}
 {-# LANGUAGE DeriveDataTypeable         #-}
-{-# LANGUAGE OverloadedStrings          #-}
 module Data.OpEnergy.Offer.API.V1.TelegramChatID
   ( TelegramChatID(..)
   ) where
 
-import           Data.Proxy                 (Proxy(..))
-import           Data.Swagger
 import           GHC.Generics
 import           Data.Typeable              (Typeable)
 import           Data.Aeson
 import           Data.Int                   (Int64)
-import           Servant.API                (FromHttpApiData(..), ToHttpApiData(..))
 
--- | telegram's own id for a group, which telegram numbers with a negative id.
+-- | telegram's own id for a chat: the group the trade chat mirrors, or the
+-- one to one conversation somebody presses Start in. A group's id is
+-- negative and a conversation's is positive, so the sign is what tells
+-- them apart.
 --
--- A number rather than text, which is how telegram speaks it and how it is
--- stored, so that this carries the same value over the API, in config and
--- in the database as the bare 'Int64' it replaces. Its purpose is the
--- type: a chat id, an update id, a message id and an account id are all
--- 'Int64', and nothing but the name of the argument used to say which of
--- them a function wanted.
+-- Held as the number telegram speaks, which is also what the deployment
+-- writes in TELEGRAM_CHAT_ID and what the database stores, so this carries
+-- the same value everywhere the bare 'Int64' it replaces did.
+--
+-- The point of the wrapper is the type: an update id and an account id are
+-- 'Int64' too, and before this nothing but the name of an argument said
+-- which of them a function wanted.
 newtype TelegramChatID = TelegramChatID { unTelegramChatID :: Int64 }
-  deriving (Show, Eq, Ord, Generic, Typeable)
+  deriving (Eq, Ord, Generic, Typeable)
 
--- | serialised as the plain number it wraps, in JSON and in a URL alike:
--- the wrapper is for this service's own types and is not something a
--- client or a config file has to know about
+-- | shown as the bare number, which is what a log line of one reads as.
+-- Derived, it would print the constructor and the field name.
+instance Show TelegramChatID where
+  show (TelegramChatID i) = show i
+
+-- | read from the config file and written to telegram's own requests as
+-- the plain number it wraps. There is no schema or URL instance: no
+-- endpoint takes a chat id, and an unused one would be a trap for whoever
+-- first wrote a route, which did.
 instance ToJSON TelegramChatID where
   toJSON (TelegramChatID i) = toJSON i
 instance FromJSON TelegramChatID where
   parseJSON v = TelegramChatID <$> parseJSON v
-instance ToSchema TelegramChatID where
-  declareNamedSchema _ = declareNamedSchema (Proxy :: Proxy Int64)
-instance ToParamSchema TelegramChatID where
-  toParamSchema _ = toParamSchema (Proxy :: Proxy Int64)
-instance FromHttpApiData TelegramChatID where
-  parseQueryParam raw = TelegramChatID <$> parseQueryParam raw
-  parseUrlPiece raw = TelegramChatID <$> parseUrlPiece raw
-instance ToHttpApiData TelegramChatID where
-  toQueryParam (TelegramChatID i) = toQueryParam i
-

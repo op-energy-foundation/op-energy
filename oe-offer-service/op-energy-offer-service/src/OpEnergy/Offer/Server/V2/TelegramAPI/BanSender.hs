@@ -21,11 +21,12 @@ import           Control.Monad.Logger (logError, logInfo)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
+
 import           Servant (NoContent(..))
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import           Data.OpEnergy.Offer.API.V1.TelegramUserID
-                 ( TelegramUserID(..)
+                 ( TelegramUserID
                  )
 import           Data.Text.Show (tshow)
 
@@ -84,7 +85,7 @@ banSender telegramUserId token =
   -- log line is the only place it is written down
   lift $ runLogging $ $(logInfo)
     ( "banSender: moderator " <> tshow moderatorUUID
-    <> " banned telegram account " <> tshow (unTelegramUserID telegramUserId)
+    <> " banned telegram account " <> tshow telegramUserId
     <> " from group " <> tshow chatId'
     )
   return NoContent
