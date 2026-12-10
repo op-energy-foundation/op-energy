@@ -9,17 +9,15 @@ module OpEnergy.Account.Server.V2.AccountService.CreditBalance
   , creditBalance
   ) where
 
-import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
-import           Control.Monad.Trans (lift)
-import           Control.Monad.Trans.Except (ExceptT(..), runExceptT)
+import           Control.Monad.Trans.Except (ExceptT(..))
 import           Data.Maybe(fromMaybe)
 import           Data.Text(Text)
 import           Data.Time.Clock(getCurrentTime)
 import           Data.Time.Clock.POSIX(utcTimeToPOSIXSeconds)
 
-import           Database.Persist.Postgresql
+import           Database.Persist
 
 import           Data.OpEnergy.Account.API.V2.LedgerReason
                  ( LedgerReason(..)
@@ -35,7 +33,9 @@ import           Data.OpEnergy.Account.API.V2.BalanceAdjustResult
                  )
 
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, runLogging, profile
+                 , withDBTransactionExceptT
+                 )
 import           OpEnergy.Account.Server.V1.LedgerEntry
                  ( LedgerDirection(..), adjustBalanceTx
                  )
@@ -49,6 +49,8 @@ import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
 import           OpEnergy.Account.Server.V2.AccountService.CheckInternalSecret
                  ( checkInternalServiceSecret
+                 , Verified
+                 , InternalSecret(..)
                  )
 
 
@@ -75,13 +77,21 @@ creditBalance
 creditBalance secret request =
     let name = "V2.creditBalance"
     in profile name $ runExceptPrefixT name $ do
-  checkInternalServiceSecret secret
-  State{ accountDBPool = pool } <- lift ask
+  verified <- checkInternalServiceSecret (InternalSecret secret)
+  creditBalanceVerified verified request
+
+-- | the body of 'creditBalance'. It takes the checked secret, so its own
+-- signature says the check has happened.
+creditBalanceVerified
+  :: Verified InternalSecret
+  -> BalanceAdjustRequest
+  -> ExceptT CallstackError AppM BalanceAdjustResult
+creditBalanceVerified _verified request = do
   let modelUUID = modelApiUUIDPerson (personUUID request)
   nowUTC <- liftIO getCurrentTime
   -- the account is looked up in the same transaction as the change, so it
   -- cannot be gone between finding it and crediting it
-  balance <- ExceptT $ liftIO $ flip runSqlPersistMPool pool $ runExceptT $ do
+  balance <- withDBTransactionExceptT "creditBalanceTx" $ do
     (Entity key _) <- exceptTMaybeT accountNotFound
       $ selectFirst [ PersonUuid ==. modelUUID ] []
     ExceptT $ adjustBalanceTx

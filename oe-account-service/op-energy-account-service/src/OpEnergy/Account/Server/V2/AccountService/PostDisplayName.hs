@@ -12,7 +12,7 @@ import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
-import           Control.Monad.Trans.Except (throwE)
+import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Data.Maybe (isJust)
 import           Data.Time.Clock(getCurrentTime)
 import           Data.Time.Clock.POSIX(utcTimeToPOSIXSeconds)
@@ -25,7 +25,9 @@ import           Data.OpEnergy.Account.API.V2.AccountInfo
                  )
 
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, State(..), runLogging, profile
+                 , withDBTransactionEither
+                 )
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByAccountToken, mgetPersonByDisplayName)
 import           OpEnergy.Account.Server.V1.Person
@@ -56,14 +58,14 @@ postDisplayName
 postDisplayName token newName =
     let name = "V2.postDisplayName"
     in profile name $ runExceptPrefixT name $ do
-  State{ accountDBPool = pool
+  State{
        } <- lift ask
   (Entity personKey person) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
   -- check uniqueness
   mexists <- lift $ mgetPersonByDisplayName newName
   when (isJust mexists) $ throwE displayNameAlreadyTaken
-  liftIO $ flip runSqlPersistMPool pool $ do
+  _ <- ExceptT $ withDBTransactionEither "postDisplayNameTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
     update personKey

@@ -8,7 +8,7 @@ module OpEnergy.Account.Server.V2.AccountService.Login
   ) where
 
 import           Control.Monad (when)
-import           Control.Monad.Trans.Except (throwE)
+import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
@@ -19,7 +19,8 @@ import qualified Data.ByteString.Lazy as LBS
 import           Data.Time.Clock (getCurrentTime)
 import           Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 
-import           Database.Persist.Postgresql
+import           Database.Persist
+import           Database.Persist.Sql (updateWhereCount)
 import qualified Data.Aeson as Aeson
 import qualified Web.ClientSession as ClientSession
 import qualified Prometheus as P
@@ -35,7 +36,9 @@ import           Data.OpEnergy.Account.API.V2.LoginResult
 
 import           OpEnergy.Account.Server.V1.Config
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, State(..), runLogging, profile
+                 , withDBTransactionEither
+                 )
 import           OpEnergy.Account.Server.V1.Metrics(MetricsState(..))
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByHashedSecret)
@@ -72,7 +75,6 @@ login secret =
                          , configAccountTokenEncryptionPrivateKey =
                            configAccountTokenEncryptionPrivateKey
                          }
-       , accountDBPool = pool
        , metrics = MetricsState { accountTokenEncrypt = accountTokenEncrypt
                                 , accountUpdateLoginsCount = accountUpdateLoginsCount
                                 }
@@ -100,8 +102,13 @@ login secret =
   notificationUUID <- liftIO generateRandomUUID
   nowUTC <- liftIO getCurrentTime
   let now = utcTimeToPOSIXSeconds nowUTC
-  mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
-    $ flip runSqlPersistMPool pool $ do
+  -- Uses 'withDBTransactionEither', so that a failed query is reported as
+  -- an error rather than as the 'Nothing' this block uses to mean "the
+  -- account is banned". The metric still wraps the call, so the timing
+  -- stays comparable; a failed query is now timed too, where before the
+  -- exception skipped the observation
+  mcounted <- ExceptT $ P.observeDuration accountUpdateLoginsCount
+    $ withDBTransactionEither "raiseLoginsCount" $ do
       raised <- updateWhereCount
         [ PersonId ==. personKey
         , PersonBannedAt ==. Nothing

@@ -11,6 +11,7 @@ import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
+import           Control.Monad.Trans.Except (ExceptT(..))
 import qualified Data.Text.Encoding as Text
 import           Data.Time.Clock(getCurrentTime)
 import           Data.Time.Clock.POSIX(utcTimeToPOSIXSeconds)
@@ -28,7 +29,9 @@ import           Data.OpEnergy.Account.API.V2.SetPasswordRequest
                  )
 
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, State(..), runLogging, profile
+                 , withDBTransactionEither
+                 )
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByAccountToken)
 import           OpEnergy.Account.Server.V1.Person
@@ -59,7 +62,7 @@ setPassword
 setPassword token (SetPasswordRequest (Password rawPw)) =
     let name = "V2.setPassword"
     in profile name $ runExceptPrefixT name $ do
-  State{ accountDBPool = pool
+  State{
        } <- lift ask
   (Entity personKey _) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
@@ -67,7 +70,7 @@ setPassword token (SetPasswordRequest (Password rawPw)) =
     $ liftIO $! BCrypt.hashPasswordUsingPolicy
       BCrypt.fastBcryptHashingPolicy
       (Text.encodeUtf8 rawPw)
-  liftIO $! flip runSqlPersistMPool pool $ do
+  _ <- ExceptT $ withDBTransactionEither "setPasswordTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
     update personKey

@@ -216,6 +216,7 @@ test-suite op-energy-account-service-test
                     , op-energy-account-api
                     , persistent
                     , text
+                    , transformers
     ghc-options:    -Wall -Werror
     default-extensions:       OverloadedStrings
                             , NumericUnderscores

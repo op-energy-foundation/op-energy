@@ -12,6 +12,7 @@ import           Data.Map(Map)
 import qualified Control.Concurrent.STM as STM
 import           Control.Concurrent.STM.TVar (TVar)
 import qualified Control.Concurrent.STM.TVar as TVar
+import           Control.Monad(join)
 import           Control.Monad.Trans.Except(runExceptT, ExceptT(..))
 import           Control.Monad.Trans.Reader (runReaderT, ReaderT, ask, asks, local)
 import           Control.Monad.IO.Class (MonadIO, liftIO)
@@ -149,20 +150,38 @@ profileM callstackV metricsV next = do
   histogram <- liftIO $ dynamicHistogram metricsV callstackV
   P.observeDuration histogram next
 
+-- | runs the given transaction, reporting a failed query as
+-- 'dbQueryError' and logging it.
+--
+-- The one place the pool, the exception handler and the histogram are
+-- written down; 'withDBTransactionIO' is this with the error dropped.
+withDBTransactionEitherIO
+  :: State
+  -> Text
+  -> (ReaderT SqlBackend (NoLoggingT (ResourceT IO))) r
+  -> IO (Either CallstackError r)
+withDBTransactionEitherIO state header next = profileM newHeader metricsV $ do
+  -- E is Control.Exception.Safe, so an asynchronous exception -- the
+  -- cancellation used to shut a scheduler down -- passes through rather
+  -- than being reported here as a failed query
+  E.handle (\(err::SomeException) -> do
+               runLoggingIO state
+                 $ $(logError) (newHeader <> ": " <> Text.pack (show err))
+               return $! Left dbQueryError
+           ) $ flip runSqlPersistMPool pool (Right <$> next)
+  where
+    newHeader = header <> ".DBT"
+    metricsV = dynamicHistograms (metrics state)
+    pool = accountDBPool state
+
 withDBTransactionIO
   :: State
   -> Text
   -> (ReaderT SqlBackend (NoLoggingT (ResourceT IO))) r
   -> IO (Maybe r)
-withDBTransactionIO state header next = profileM newHeader metricsV $ do
-  E.handle (\(err::SomeException) -> do
-               runLoggingIO state $ $(logError) (newHeader <> ": " <> Text.pack (show err))
-               return Nothing
-           ) $ flip runSqlPersistMPool pool (Just <$> next)
-  where
-    newHeader = header <> ".DBT"
-    metricsV = dynamicHistograms (metrics state)
-    pool = accountDBPool state
+withDBTransactionIO state header next =
+  fmap (either (const Nothing) Just)
+    $ withDBTransactionEitherIO state header next
 
 withDBTransaction
   :: ( MonadIO m
@@ -175,6 +194,60 @@ withDBTransaction name next = profile name $ do
   header <- asks callStack
   state <- ask
   liftIO $ withDBTransactionIO state header next
+
+-- | as 'withDBTransaction', but a failed query is 'dbQueryError' rather
+-- than 'Nothing'.
+--
+-- 'withDBTransaction' reports a failure as 'Nothing', which a caller has
+-- to give a meaning of its own, and which nests when the block's own
+-- answer is a 'Maybe' too. This reports it as the error it is, so the
+-- result composes with @ExceptT CallstackError@ directly.
+--
+-- 'withDBTransaction' is kept: every caller of it reads its 'Nothing' as
+-- "nothing found", which is what it wants, so converting them all would be
+-- a large change for no gain.
+--
+-- Example:
+--
+-- > mcounted <- ExceptT $ withDBTransactionEither "raiseLoginsCount" $ do
+-- >   raised <- updateWhereCount [ ... ] [ ... ]
+-- >   if raised /= 1 then return Nothing else fmap (fmap personLoginsCount) (get key)
+withDBTransactionEither
+  :: ( MonadIO m
+     , MonadMonitor m
+     )
+  => Text
+  -> (ReaderT SqlBackend (NoLoggingT (ResourceT IO))) r
+  -> AppT m (Either CallstackError r)
+withDBTransactionEither name next = profile name $ do
+  header <- asks callStack
+  state <- ask
+  liftIO $ withDBTransactionEitherIO state header next
+
+-- | 'withDBTransactionEither' for a transaction, which answers an
+-- @Either CallstackError@ of its own, so that its error and a failed query
+-- reach the caller the same way.
+--
+-- Note that a 'throwE' inside the block is a value and not an exception,
+-- so the transaction still commits: put the checks, which can fail,
+-- before anything is written.
+--
+-- Example:
+--
+-- > balance <- withDBTransactionExceptT "creditBalanceTx" $ do
+-- >   (Entity key _) <- exceptTMaybeT accountNotFound
+-- >     $ selectFirst [ PersonUuid ==. uuid ] []
+-- >   ExceptT $ adjustBalanceTx key Credit sats reason ref now
+withDBTransactionExceptT
+  :: ( MonadIO m
+     , MonadMonitor m
+     )
+  => Text
+  -> ExceptT CallstackError
+       (ReaderT SqlBackend (NoLoggingT (ResourceT IO))) r
+  -> ExceptT CallstackError (AppT m) r
+withDBTransactionExceptT name next =
+  ExceptT $ fmap join $ withDBTransactionEither name $ runExceptT next
 
 getCurrentHeaderTip
   :: MonadIO m

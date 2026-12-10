@@ -13,10 +13,11 @@ import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
-import           Control.Monad.Trans.Except (throwE)
+import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import qualified Data.Text.Encoding as Text
 import qualified Data.ByteString.Lazy as LBS
-import           Database.Persist.Postgresql
+import           Database.Persist
+import           Database.Persist.Sql (updateWhereCount)
 import qualified Crypto.BCrypt as BCrypt
 import qualified Data.Aeson as Aeson
 import qualified Web.ClientSession as ClientSession
@@ -35,7 +36,9 @@ import           Data.OpEnergy.Account.API.V2.LoginResult
 
 import           OpEnergy.Account.Server.V1.Config
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, State(..), runLogging, profile
+                 , withDBTransactionEither
+                 )
 import           OpEnergy.Account.Server.V1.Metrics(MetricsState(..))
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByDisplayName)
@@ -69,7 +72,6 @@ loginByPassword (PasswordLoginRequest dn pw) =
   State{ config = Config { configAccountTokenEncryptionPrivateKey =
                            configAccountTokenEncryptionPrivateKey
                          }
-       , accountDBPool = pool
        , metrics = MetricsState { accountTokenEncrypt = accountTokenEncrypt
                                 , accountUpdateLoginsCount = accountUpdateLoginsCount
                                 }
@@ -100,8 +102,10 @@ loginByPassword (PasswordLoginRequest dn pw) =
   -- row then holds, so it would match again if the ban were ever lifted
   -- by hand. Either this wins and the ban's own increment leaves the
   -- token dead, or the ban wins and nothing is issued
-  mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
-    $ flip runSqlPersistMPool pool $ do
+  -- as V2.login: the 'Nothing' of this block means "this account is
+  -- banned", so a failed query must not arrive as the same answer
+  mcounted <- ExceptT $ P.observeDuration accountUpdateLoginsCount
+    $ withDBTransactionEither "raiseLoginsCount" $ do
       raised <- updateWhereCount
         [ PersonId ==. personKey
         , PersonBannedAt ==. Nothing
