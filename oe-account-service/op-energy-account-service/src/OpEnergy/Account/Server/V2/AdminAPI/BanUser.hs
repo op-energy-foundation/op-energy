@@ -20,9 +20,10 @@ module OpEnergy.Account.Server.V2.AdminAPI.BanUser
   ) where
 
 import           Control.Monad (when)
-import           Control.Monad.IO.Class (liftIO)
+import           Control.Monad.IO.Class (MonadIO, liftIO)
 import           Control.Monad.Logger (logError)
 import           Control.Monad.Trans (lift)
+import           Control.Monad.Trans.Reader (ReaderT)
 import           Control.Monad.Trans.Except (throwE)
 import           Data.Time.Clock (getCurrentTime)
 import           Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
@@ -32,6 +33,7 @@ import           Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 
 import           Database.Persist
+import           Database.Persist.Sql (SqlBackend, rawSql)
 import           Servant.API (toQueryParam)
 
 import qualified Data.OpEnergy.Account.API.V1.Account as API
@@ -83,14 +85,15 @@ banUser targetUUID token =
   -- a moderator, who bans their own account, locks themselves out with no
   -- way back, as there is no unban
   when (personUuid moderator == targetKeyUUID) $ throwE cannotBanSelf
-  -- The account is read and banned in one transaction. Read in a
-  -- transaction of its own, the row could be renamed, or banned by
-  -- another moderator, in between, and the log would then name a display
-  -- name the ban never saw. One transaction narrows that window; at READ
-  -- COMMITTED, and without a row lock, it does not close it
+  -- The account is read FOR UPDATE and banned in one transaction, so a
+  -- rename, or another moderator's ban of the same account, waits for this
+  -- transaction to commit instead of landing in between. Without the lock
+  -- the moderation log could name a display name the ban never saw, and
+  -- two moderators could each read the account as unbanned and each raise
+  -- its logins counter
   target <- withDBTransactionExceptT "banUserTx" $ do
     (Entity targetKey target) <- exceptTMaybeT accountNotFound
-      $ selectFirst [ PersonUuid ==. targetKeyUUID ] []
+      $ getPersonForUpdate targetKeyUUID
     now <- fmap utcTimeToPOSIXSeconds (liftIO getCurrentTime)
     lift $ update targetKey
       [ PersonBannedAt =. Just now
@@ -116,6 +119,24 @@ banUser targetUUID token =
   return $! BanUserResult
     (apiModelUUIDPerson $ personUuid target)
     (personDisplayName target)
+
+-- | the account of the given uuid, read FOR UPDATE so that the rest of the
+-- transaction holds: another transaction, which wants the same row, waits
+-- for this one to commit rather than changing it in between.
+--
+-- 'selectFirst' takes no lock, which is why this is written out: the same
+-- reason 'OpEnergy.Offer.Server.V2.CancelAPI.Cancel.getOfferForUpdate'
+-- exists in the offer service.
+getPersonForUpdate
+  :: MonadIO m
+  => UUID Person
+  -> ReaderT SqlBackend m (Maybe (Entity Person))
+getPersonForUpdate uuid = do
+  rows <- rawSql "SELECT ?? FROM person WHERE uuid = ? FOR UPDATE"
+    [ toPersistValue uuid ]
+  return $! case rows of
+    (row : _) -> Just row
+    _ -> Nothing
 
 -- | the text of a uuid, which is what the moderation log names a target
 -- by: its ids are text, because the things a moderator acts on are not of
