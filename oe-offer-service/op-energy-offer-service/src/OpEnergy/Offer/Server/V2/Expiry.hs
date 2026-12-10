@@ -8,6 +8,7 @@ import           Control.Monad(forM, forM_)
 import           Control.Monad.IO.Class(liftIO, MonadIO)
 import           Control.Monad.Trans(lift)
 import           Control.Monad.Trans.Except(ExceptT(..))
+import qualified Data.List as List
 import qualified Data.Text as Text
 
 import           Database.Persist.Postgresql
@@ -91,7 +92,10 @@ expireStaleOffers tipHeight =
     forM_ mclosed $ \(offerVal, refunded, ecredited) ->
       lift $ notifyExpired offerId offerVal refunded ecredited
     return mclosed
-  return $! length [ () | (Just _)<- results ]
+  -- counted with a strict fold rather than by taking the length of a list
+  -- of units, which is built only to be measured
+  return $! List.foldl' (\acc mclosedV -> maybe acc (const $! acc + 1) mclosedV)
+    0 results
 
 -- | tells an offer's creator that it expired and what came back.
 --
