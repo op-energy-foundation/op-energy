@@ -12,9 +12,8 @@ module OpEnergy.Account.Server.V1.Wallet
   ) where
 
 import           Control.Monad.IO.Class (MonadIO, liftIO)
-import           Data.Pool (Pool)
-import           Database.Persist.Sql (SqlBackend)
 
+import           OpEnergy.Account.Server.V1.DBTransaction (DBContext)
 import           OpEnergy.Account.Server.V1.Config
                  ( Config(..)
                  )
@@ -35,10 +34,10 @@ import           OpEnergy.Account.Server.V1.Wallet.Mock (mockWalletBackend)
 newWalletBackend
   :: MonadIO m
   => Config
-  -> Pool SqlBackend
+  -> DBContext
   -> m WalletBackend
-newWalletBackend config pool = case configWalletBackend config of
-  WalletModeMock -> return $! mockWalletBackend pool
+newWalletBackend config ctx = case configWalletBackend config of
+  WalletModeMock -> return $! mockWalletBackend ctx
   WalletModeLNBits -> do
     -- asked here rather than by everifyWalletConfig: whether two keys
     -- address one wallet is only known by asking LNBits, and this is
@@ -55,4 +54,4 @@ newWalletBackend config pool = case configWalletBackend config of
       (configLNBitsURL config)
       (configLNBitsInvoiceKey config)
       (configLNBitsAdminKey config)
-      pool
+      ctx

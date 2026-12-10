@@ -1,12 +1,10 @@
 {--
  - This module defines data type that keep all the state, used by backend
  -}
-{-# LANGUAGE TemplateHaskell #-}
 module OpEnergy.Account.Server.V1.Class where
 
 import           Data.ByteString(ByteString)
 import           Data.Text(Text)
-import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TE
 import           Data.Map(Map)
 import qualified Control.Concurrent.STM as STM
@@ -17,24 +15,30 @@ import           Control.Monad.Trans.Except(runExceptT, ExceptT(..))
 import           Control.Monad.Trans.Reader (runReaderT, ReaderT, ask, asks, local)
 import           Control.Monad.IO.Class (MonadIO, liftIO)
 import           Control.Monad.Trans(lift)
-import           Control.Monad.Logger (runLoggingT, filterLogger, LoggingT, MonadLoggerIO, Loc, LogSource, LogLevel, LogStr, logError, NoLoggingT)
+import           Control.Monad.Logger
+                 ( LogLevel, LoggingT, MonadLoggerIO, NoLoggingT
+                 )
 import           Servant (Handler )
 import           Data.Pool(Pool)
-import           Database.Persist.Postgresql (SqlBackend, runSqlPersistMPool)
+import           Database.Persist.Postgresql (SqlBackend)
 import           Control.Monad.Trans.Resource
 
 import qualified Crypto.Hash.SHA256 as SHA256
 
 import           Prometheus(MonadMonitor(..))
-import qualified Prometheus as P
-import           Control.Exception.Safe (SomeException)
-import qualified Control.Exception.Safe as E
 
 import           Data.OpEnergy.Account.API.V1.Account
 import           Data.OpEnergy.API.V1.Block(BlockHeight, BlockHeader)
 import           OpEnergy.Error
 import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 import qualified OpEnergy.BlockTimeStrike.Server.V1.Class as BlockTime
+import           OpEnergy.Account.Server.V1.DBTransaction
+                 ( DBContext, newDBContext
+                 , withDBTransactionEitherIO, withDBTransactionIO
+                 )
+import           OpEnergy.Account.Server.V1.Logging
+                 ( LogFunc, runLoggingWith
+                 )
 import           OpEnergy.Account.Server.V1.Wallet
                  ( WalletBackend, newWalletBackend
                  )
@@ -46,8 +50,6 @@ import           OpEnergy.Account.Server.V1.Metrics
 
 instance MonadMonitor Handler where
   doIO = liftIO
-
-type LogFunc = Loc -> LogSource -> LogLevel -> LogStr -> IO ()
 
 type AccountsCache = Map AccountToken Person
 -- | defines the whole state used by backend
@@ -88,7 +90,11 @@ defaultState :: (MonadLoggerIO m ) => Config-> MetricsState-> LogFunc-> Pool Sql
 defaultState config metrics logFunc accountDBPool = do
   logLevelV <- liftIO $ TVar.newTVarIO (configLogLevelMin config)
   blockTimeState <- BlockTime.defaultState config
-  walletV <- newWalletBackend config accountDBPool
+  -- the backend runs transactions of its own, and is built before this
+  -- 'State' is: it is given what a transaction needs rather than the
+  -- 'State', which does not exist yet
+  walletV <- newWalletBackend config
+    $ newDBContext config metrics logFunc accountDBPool
   walletAttemptsV <- newWalletAttempts
   return $ State
     { config = config
@@ -109,19 +115,13 @@ runAppT :: (Monad m) => State-> AppT m a-> m a
 runAppT s x = runReaderT x s
 
 runLoggingIO :: State -> LoggingT IO a -> IO ()
-runLoggingIO state loggingAction = do
-  let
-      State{ logFunc = logFunc, config = Config{ configLogLevelMin = logLevelMin}} = state
-  let filterUnwantedLevels _source level = level >= logLevelMin
-  _ <- runLoggingT (filterLogger filterUnwantedLevels loggingAction) logFunc
-  return ()
+runLoggingIO state = runLoggingWith (logFunc state)
+  (configLogLevelMin (config state))
 
 runLogging :: MonadIO m => LoggingT m a -> AppT m ()
 runLogging loggingAction = do
-  State{ logFunc = logFunc, config = Config{ configLogLevelMin = logLevelMin}} <- ask
-  let filterUnwantedLevels _source level = level >= logLevelMin
-  _ <- lift $ runLoggingT (filterLogger filterUnwantedLevels loggingAction) logFunc
-  return ()
+  State{ logFunc = logFunc, config = config } <- ask
+  lift $ runLoggingWith logFunc (configLogLevelMin config) loggingAction
 
 profile
   :: ( MonadIO m
@@ -138,50 +138,10 @@ profile name next = do
   local (\r-> r{ callStack = newCallStack}) $ do
     profileM newCallStack (dynamicHistograms metricsV) next
 
-profileM
-  :: ( MonadIO m
-     , MonadMonitor m
-     )
-  => Text
-  -> TVar (Map Text P.Histogram)
-  -> m r
-  -> m r
-profileM callstackV metricsV next = do
-  histogram <- liftIO $ dynamicHistogram metricsV callstackV
-  P.observeDuration histogram next
-
--- | runs the given transaction, reporting a failed query as
--- 'dbQueryError' and logging it.
---
--- The one place the pool, the exception handler and the histogram are
--- written down; 'withDBTransactionIO' is this with the error dropped.
-withDBTransactionEitherIO
-  :: State
-  -> Text
-  -> (ReaderT SqlBackend (NoLoggingT (ResourceT IO))) r
-  -> IO (Either CallstackError r)
-withDBTransactionEitherIO state header next = profileM newHeader metricsV $ do
-  -- E is Control.Exception.Safe, so an asynchronous exception -- the
-  -- cancellation used to shut a scheduler down -- passes through rather
-  -- than being reported here as a failed query
-  E.handle (\(err::SomeException) -> do
-               runLoggingIO state
-                 $ $(logError) (newHeader <> ": " <> Text.pack (show err))
-               return $! Left dbQueryError
-           ) $ flip runSqlPersistMPool pool (Right <$> next)
-  where
-    newHeader = header <> ".DBT"
-    metricsV = dynamicHistograms (metrics state)
-    pool = accountDBPool state
-
-withDBTransactionIO
-  :: State
-  -> Text
-  -> (ReaderT SqlBackend (NoLoggingT (ResourceT IO))) r
-  -> IO (Maybe r)
-withDBTransactionIO state header next =
-  fmap (either (const Nothing) Just)
-    $ withDBTransactionEitherIO state header next
+-- | the parts of a running service that running a transaction needs
+dbContext :: State -> DBContext
+dbContext state = newDBContext (config state) (metrics state) (logFunc state)
+  (accountDBPool state)
 
 withDBTransaction
   :: ( MonadIO m
@@ -193,7 +153,7 @@ withDBTransaction
 withDBTransaction name next = profile name $ do
   header <- asks callStack
   state <- ask
-  liftIO $ withDBTransactionIO state header next
+  liftIO $ withDBTransactionIO (dbContext state) header next
 
 -- | as 'withDBTransaction', but a failed query is 'dbQueryError' rather
 -- than 'Nothing'.
@@ -222,7 +182,7 @@ withDBTransactionEither
 withDBTransactionEither name next = profile name $ do
   header <- asks callStack
   state <- ask
-  liftIO $ withDBTransactionEitherIO state header next
+  liftIO $ withDBTransactionEitherIO (dbContext state) header next
 
 -- | 'withDBTransactionEither' for a transaction, which answers an
 -- @Either CallstackError@ of its own, so that its error and a failed query

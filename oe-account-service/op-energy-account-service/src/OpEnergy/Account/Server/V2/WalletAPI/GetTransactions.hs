@@ -37,9 +37,10 @@ import           Data.OpEnergy.Account.API.V1.Sats (Sats(..))
 import           Data.OpEnergy.Account.API.V2.LedgerReference
                  ( LedgerReference(..)
                  )
-import           Data.OpEnergy.Account.API.V2.WalletTransaction
-                 ( WalletTransaction(..)
-                 )
+-- qualified only, as the field names of WalletTransaction are the bare
+-- JSON names: see that module
+import qualified Data.OpEnergy.Account.API.V2.WalletTransaction
+                 as WalletTransaction
 import           Data.OpEnergy.Account.API.V2.WalletTransactionId
                  ( WalletTransactionId(..)
                  )
@@ -156,15 +157,19 @@ opaqueId salt key = WalletTransactionId
 
 -- | Model -> API glue: the ledger stores a positive amount and the direction
 -- it moved, while a client shows one signed number
-renderWalletTransaction :: Text -> Entity LedgerEntry -> WalletTransaction
-renderWalletTransaction salt (Entity key entry) = WalletTransaction
-  { walletTransactionId = opaqueId salt key
-  , walletTransactionAmountSats = signed (ledgerEntryAmountSats entry)
-  , walletTransactionReason = ledgerEntryReason entry
-  , walletTransactionBalanceAfter = ledgerEntryBalanceAfter entry
-  , walletTransactionReference =
+renderWalletTransaction
+  :: Text
+  -> Entity LedgerEntry
+  -> WalletTransaction.WalletTransaction
+renderWalletTransaction salt (Entity key entry) =
+  WalletTransaction.WalletTransaction
+  { WalletTransaction.id = opaqueId salt key
+  , WalletTransaction.amountSats = signed (ledgerEntryAmountSats entry)
+  , WalletTransaction.reason = ledgerEntryReason entry
+  , WalletTransaction.balanceAfter = ledgerEntryBalanceAfter entry
+  , WalletTransaction.reference =
       fmap LedgerReference (ledgerEntryReference entry)
-  , walletTransactionCreatedAt = ledgerEntryCreatedAt entry
+  , WalletTransaction.createdAt = ledgerEntryCreatedAt entry
   }
   where
     signed :: Sats -> Int64

@@ -62,7 +62,7 @@ instance ToSchema TelegramMessageInfo where
 defaultTelegramMessageInfo :: TelegramMessageInfo
 defaultTelegramMessageInfo = TelegramMessageInfo
   { messageId = defaultTelegramMessageID
-  , senderName = "Naimish"
+  , senderName = "Alice"
   , senderDisplayName = Just "blur_inject_439"
   , senderId = Just (TelegramUserID 775566)
   , body = "good luck"

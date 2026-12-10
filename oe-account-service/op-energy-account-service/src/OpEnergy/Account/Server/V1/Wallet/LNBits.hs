@@ -51,7 +51,6 @@ import           Control.Monad.Trans.Except
 import           Control.Monad.Trans.Reader (ReaderT)
 import           Data.Int (Int64)
 import           Data.Maybe (fromMaybe, isJust)
-import           Data.Pool (Pool)
 import           Data.Text (Text)
 import qualified Data.Text as Text
 import           Data.Time.Clock.POSIX
@@ -61,7 +60,6 @@ import           Database.Persist
 import           Database.Persist.Sql
                  ( SqlBackend, transactionUndo, updateWhereCount
                  )
-import           Database.Persist.Postgresql (runSqlPersistMPool)
 import           Data.Aeson (decode)
 import           Servant.Client
                  ( BaseUrl, ClientError(..), ClientM, responseBody
@@ -85,6 +83,10 @@ import           OpEnergy.Account.Server.V1.LedgerEntry
                  )
 import qualified OpEnergy.Account.Server.V1.Config
                  as Config (walletCallDeadlineSecs)
+import           OpEnergy.Account.Server.V1.DBTransaction
+                 ( DBContext, withDBTransactionEitherIO
+                 , withDBTransactionExceptTIO
+                 )
 import           OpEnergy.Account.Server.V1.Person (PersonId)
 import           OpEnergy.Account.Server.V1.Wallet.Class
 import           OpEnergy.Account.Server.V1.WalletInvoiceReservation
@@ -102,7 +104,7 @@ import qualified OpEnergy.Account.Server.V1.Wallet.LNBits.Client
                  )
 import           OpEnergy.Account.Server.V1.WalletPayment
 import           OpEnergy.Error
-                 ( CallstackError, dbQueryError, eitherException
+                 ( CallstackError, eitherException
                  , invoiceCreationWrittenOff
                  , walletAPIError, walletFeeAboveReserve
                  , walletInvoiceAlreadyPaid
@@ -177,19 +179,19 @@ lnbitsWalletBackend
   :: BaseUrl
   -> Text
   -> Text
-  -> Pool SqlBackend
+  -> DBContext
   -> WalletBackend
-lnbitsWalletBackend url invoiceKey adminKey pool = WalletBackend
+lnbitsWalletBackend url invoiceKey adminKey ctx = WalletBackend
   { walletKind = WalletModeLNBits
   , walletIdentity = lnbitsWalletIdentity url invoiceKey
   , walletCanSend = True
   , walletCanReceive = True
   , walletCreateInvoice =
-      createInvoice url invoiceKey (lnbitsWalletIdentity url invoiceKey) pool
-  , walletResolveInvoice = resolveInvoice url invoiceKey pool
+      createInvoice url invoiceKey (lnbitsWalletIdentity url invoiceKey) ctx
+  , walletResolveInvoice = resolveInvoice url invoiceKey ctx
   , walletPayInvoice =
       payInvoice url invoiceKey adminKey
-        (lnbitsWalletIdentity url invoiceKey) pool
+        (lnbitsWalletIdentity url invoiceKey) ctx
   , walletReadPayment = Just (readPayment url invoiceKey)
   -- an invoice of a real wallet is paid over lightning or not at all:
   -- there is no payer here, which could be asked to pretend
@@ -221,14 +223,14 @@ createInvoice
   :: BaseUrl
   -> Text
   -> Text
-  -> Pool SqlBackend
+  -> DBContext
   -> CreateInvoiceParams
   -> IO (Either CallstackError CreatedInvoice)
-createInvoice url invoiceKey identity pool params = runExceptT $ do
+createInvoice url invoiceKey identity ctx params = runExceptT $ do
   let now = createInvoiceNow params
   -- before the wallet is asked, so an invoice, which it makes, always has
   -- a row of its own to be settled onto or to be written off
-  key <- ExceptT $ beginInvoice identity pool params
+  key <- ExceptT $ beginInvoice identity ctx params
   -- given a deadline, as the slot, which is held while this call is made,
   -- stops counting once its ttl is up: without one the call could outlast
   -- the slot and the account would hold more invoices than it may. The
@@ -252,7 +254,7 @@ createInvoice url invoiceKey identity pool params = runExceptT $ do
         utcTimeToPOSIXSeconds
         (LNBits.paymentResponseExpiresAt answer)
   ExceptT
-    $ recordInvoiceAnswer pool params key paymentHashV invoiceV expiresAt
+    $ recordInvoiceAnswer ctx params key paymentHashV invoiceV expiresAt
 
 -- | the hash and the invoice of an answer, verified as this service's own
 -- types rather than trusted as the text they arrived as
@@ -287,17 +289,17 @@ readInvoiceAnswer answer = do
 -- written off, says which wallet holds the invoice it stands for
 beginInvoice
   :: Text
-  -> Pool SqlBackend
+  -> DBContext
   -> CreateInvoiceParams
   -> IO (Either CallstackError (Key WalletPayment))
-beginInvoice identity pool params = do
+beginInvoice identity ctx params =
   -- read inside the transaction rather than taken from the request: the
   -- row is written off a grace after the moment it carries, so that
   -- moment has to be the one it was written in. Read before the
   -- transaction it would still be the moment this call reached the pool,
   -- and a connection, which was waited for, would be spent out of the
   -- grace before the wallet had been asked anything
-  einserted <- eitherException $ flip runSqlPersistMPool pool $ do
+  withDBTransactionEitherIO ctx "beginInvoice" $ do
     now <- liftIO getPOSIXTime
     insert $ WalletPayment
       { walletPaymentPersonId = createInvoicePersonId params
@@ -319,9 +321,6 @@ beginInvoice identity pool params = do
       , walletPaymentCreatedAt = now
       , walletPaymentUpdatedAt = now
       }
-  -- the request fails and the wallet is never asked, so there is no
-  -- invoice to be left behind
-  return $! either (const $! Left dbQueryError) Right einserted
 
 -- | records the wallet's answer onto the row, which was begun: the hash,
 -- the invoice and the expiry are written and the row becomes 'Pending',
@@ -333,18 +332,18 @@ beginInvoice identity pool params = do
 -- The row is claimed out of 'CreationPending' by the write itself, so a
 -- row, which has since been written off, is not written onto afterwards
 recordInvoiceAnswer
-  :: Pool SqlBackend
+  :: DBContext
   -> CreateInvoiceParams
   -> Key WalletPayment
   -> PaymentHash
   -> Bolt11Invoice
   -> POSIXTime
   -> IO (Either CallstackError CreatedInvoice)
-recordInvoiceAnswer pool params key paymentHashV invoiceV expiresAt = do
+recordInvoiceAnswer ctx params key paymentHashV invoiceV expiresAt = do
   let amount = createInvoiceAmountSats params
   -- the moment is read inside the transaction as well, so what the
   -- scheduler orders by is the moment the row was written onto
-  eclaimed <- eitherException $ flip runSqlPersistMPool pool $ do
+  eclaimed <- withDBTransactionEitherIO ctx "recordInvoiceAnswer" $ do
     now <- liftIO getPOSIXTime
     -- the account's row is locked first, so the answers of one account
     -- are recorded one after another. Without it two of them read the
@@ -353,9 +352,9 @@ recordInvoiceAnswer pool params key paymentHashV invoiceV expiresAt = do
     -- and leaves the row for the scheduler to report as a lost invoice
     _ <- lockPersonTx (createInvoicePersonId params)
     -- counted before it is written, rather than left to the unique keys:
-    -- a write, which breaks one, raises a constraint violation as an
-    -- exception and answers the request with a bare 500, while the answer
-    -- this service owes is that the invoice is already recorded.
+    -- a write, which breaks one, is reported as the generic dbQueryError
+    -- by the transaction wrapper, while the answer this service owes is
+    -- that the invoice is already recorded.
     --
     -- Both keys are counted, as either can hold the answer: the hash is
     -- unique per account and direction, and so is the invoice
@@ -431,32 +430,35 @@ recordInvoiceAnswer pool params key paymentHashV invoiceV expiresAt = do
 resolveInvoice
   :: BaseUrl
   -> Text
-  -> Pool SqlBackend
+  -> DBContext
   -> PersonId
   -> Bolt11Invoice
   -> IO (Either CallstackError (Maybe ResolvedInvoice))
-resolveInvoice url invoiceKey pool asker invoiceV = do
-  (mours, mpaidByAsker) <- flip runSqlPersistMPool pool $ do
-    ours <- selectFirst
-      [ WalletPaymentInvoice ==. Just invoiceV
-      , WalletPaymentDirection ==. Incoming
-      ]
-      [ Desc WalletPaymentId ]
-    -- scoped to the account, which asked: what another account has paid is
-    -- not something this service answers. An attempt, which did not pay --
-    -- the wallet had no route, or no liquidity -- is not counted: its sats
-    -- are back and the account is free to try the same invoice again
-    paidByAsker <- selectFirst
-      [ WalletPaymentInvoice ==. Just invoiceV
-      , WalletPaymentDirection ==. Outgoing
-      , WalletPaymentPersonId ==. asker
-      , WalletPaymentStatus <-. [ Pending, Settled ]
-      ]
-      []
-    return (ours, paidByAsker)
+resolveInvoice url invoiceKey ctx asker invoiceV = runExceptT $ do
+  (mours, mpaidByAsker) <- ExceptT
+    $ withDBTransactionEitherIO ctx "resolveInvoiceFindRows"
+    $ do
+      ours <- selectFirst
+        [ WalletPaymentInvoice ==. Just invoiceV
+        , WalletPaymentDirection ==. Incoming
+        ]
+        [ Desc WalletPaymentId ]
+      -- scoped to the account, which asked: what another account has paid
+      -- is not something this service answers. An attempt, which did not
+      -- pay -- the wallet had no route, or no liquidity -- is not
+      -- counted: its sats are back and the account is free to try the
+      -- same invoice again
+      paidByAsker <- selectFirst
+        [ WalletPaymentInvoice ==. Just invoiceV
+        , WalletPaymentDirection ==. Outgoing
+        , WalletPaymentPersonId ==. asker
+        , WalletPaymentStatus <-. [ Pending, Settled ]
+        ]
+        []
+      return (ours, paidByAsker)
   let paidByAsker = isJust mpaidByAsker
   case mours of
-    Just (Entity _ payment) -> return $! Right $! Just $! ResolvedInvoice
+    Just (Entity _ payment) -> return $! Just $! ResolvedInvoice
       { resolvedInvoiceAmountSats = walletPaymentAmountSats payment
       , resolvedInvoicePersonId = Just (walletPaymentPersonId payment)
       , resolvedInvoicePayable = walletPaymentStatus payment == Pending
@@ -466,15 +468,17 @@ resolveInvoice url invoiceKey pool asker invoiceV = do
     -- another wallet's: what names a payment is its hash, and one hash
     -- can be carried by more than one invoice. So the wallet reads it and
     -- the hash it answers is looked for as well
-    Nothing -> runExceptT $ do
+    Nothing -> do
       decoded <- ExceptT $ callLNBits url $ LNBits.decodeInvoice invoiceKey
         $ LNBits.DecodeRequest (unBolt11Invoice invoiceV)
       paymentHashV <- ExceptT $ return $! readDecodedHash decoded
-      mbyHash <- lift $ flip runSqlPersistMPool pool $ selectFirst
-        [ WalletPaymentPaymentHash ==. Just paymentHashV
-        , WalletPaymentDirection ==. Incoming
-        ]
-        [ Desc WalletPaymentId ]
+      mbyHash <- ExceptT
+        $ withDBTransactionEitherIO ctx "resolveInvoiceFindByHash"
+        $ selectFirst
+          [ WalletPaymentPaymentHash ==. Just paymentHashV
+          , WalletPaymentDirection ==. Incoming
+          ]
+          [ Desc WalletPaymentId ]
       return $! Just $! case mbyHash of
         -- an invoice of this service under a string it was not issued as.
         -- The account, which is owed it, is named -- which is what refuses
@@ -530,7 +534,7 @@ payInvoice
   -> Text
   -> Text
   -> Text
-  -> Pool SqlBackend
+  -> DBContext
   -> PayInvoiceParams
   -> IO (Either CallstackError PaidInvoice)
 payInvoice = payOverLightning
@@ -541,10 +545,10 @@ payOverLightning
   -> Text
   -> Text
   -> Text
-  -> Pool SqlBackend
+  -> DBContext
   -> PayInvoiceParams
   -> IO (Either CallstackError PaidInvoice)
-payOverLightning url invoiceKey adminKey identity pool params =
+payOverLightning url invoiceKey adminKey identity ctx params =
     runExceptT $ do
   decoded <- ExceptT $ callLNBits url $ LNBits.decodeInvoice invoiceKey
     $ LNBits.DecodeRequest (unBolt11Invoice (payInvoiceBolt11 params))
@@ -552,11 +556,13 @@ payOverLightning url invoiceKey adminKey identity pool params =
   -- the hash names the payment, the string it arrived as does not: an
   -- invoice of this service, which was handed in under another encoding
   -- of its hash, is still recognised as its own
-  mours <- lift $ flip runSqlPersistMPool pool $ selectFirst
-    [ WalletPaymentPaymentHash ==. Just paymentHashV
-    , WalletPaymentDirection ==. Incoming
-    ]
-    [ Desc WalletPaymentId ]
+  mours <- ExceptT
+    $ withDBTransactionEitherIO ctx "payOverLightningFindOwnInvoice"
+    $ selectFirst
+      [ WalletPaymentPaymentHash ==. Just paymentHashV
+      , WalletPaymentDirection ==. Incoming
+      ]
+      [ Desc WalletPaymentId ]
   -- an account paying its own invoice would be debited and credited for
   -- one payment, and the wallet, which holds both sides, would allow it
   case mours of
@@ -593,9 +599,9 @@ payOverLightning url invoiceKey adminKey identity pool params =
           > payInvoiceFeeReserveSats params)
       $ throwE walletFeeAboveReserve
   balanceAfterDebit <- ExceptT
-    $ recordPendingPayment identity pool params paymentHashV
+    $ recordPendingPayment identity ctx params paymentHashV
   paid <- ExceptT
-    $ sendPayment url adminKey pool params paymentHashV balanceAfterDebit
+    $ sendPayment url adminKey ctx params paymentHashV balanceAfterDebit
   -- the wallet settled an invoice of this service inside itself, so the
   -- row, which stands for that invoice here, is settled with it and the
   -- caller credits the account it was created for. Left to the scheduler
@@ -610,7 +616,7 @@ payOverLightning url invoiceKey adminKey identity pool params =
     Just (Entity ourKey ourInvoice)
       | isOurOwnInvoice
         && paidInvoiceProgress paid == PaymentSettled -> do
-          esettled <- lift $ settleOwnInvoice pool ourKey (payInvoiceNow params)
+          esettled <- lift $ settleOwnInvoice ctx ourKey (payInvoiceNow params)
           -- the recipient is only named where its invoice was settled:
           -- the caller credits from a row, which is Settled, so naming
           -- one, which is still Pending, asks for a credit, which quietly
@@ -629,12 +635,12 @@ payOverLightning url invoiceKey adminKey identity pool params =
 -- which got there first, is not written over
 settleOwnInvoice
   :: MonadIO m
-  => Pool SqlBackend
+  => DBContext
   -> Key WalletPayment
   -> POSIXTime
   -> m (Either CallstackError ())
-settleOwnInvoice pool key now = do
-  eupdated <- liftIO $ eitherException $ flip runSqlPersistMPool pool
+settleOwnInvoice ctx key now = do
+  eupdated <- liftIO $ withDBTransactionEitherIO ctx "settleOwnInvoice"
     $ updateWhereCount
       [ WalletPaymentId ==. key, WalletPaymentStatus ==. Pending ]
       [ WalletPaymentStatus =. Settled, WalletPaymentUpdatedAt =. now ]
@@ -642,7 +648,7 @@ settleOwnInvoice pool key now = do
   -- so nothing credits the account it was created for, and a caller,
   -- which was told the payment went, would otherwise report a recipient
   -- it had not managed to settle for
-  return $! either (const (Left dbQueryError)) (const (Right ())) eupdated
+  return $! fmap (const ()) eupdated
 
 -- | names the wallet, which an instance and a key together address, so a
 -- payment records the wallet it was made at.
@@ -675,26 +681,25 @@ readDecodedHash decoded = either
 -- The reserve is kept in the fee column until the real fee is known
 recordPendingPayment
   :: Text
-  -> Pool SqlBackend
+  -> DBContext
   -> PayInvoiceParams
   -> PaymentHash
   -> IO (Either CallstackError Sats)
-recordPendingPayment identity pool params paymentHashV = do
+recordPendingPayment identity ctx params paymentHashV = runExceptT $ do
   let now = payInvoiceNow params
       amount = fromMaybe (Sats 0) (payInvoiceAmountSats params)
       reserve = payInvoiceFeeReserveSats params
-  erecorded <- eitherException $ flip runSqlPersistMPool pool $ do
+  withDBTransactionExceptTIO ctx "recordPendingPayment" $ do
     -- taken in the transaction, which records the payment, so a payment,
     -- which is recorded, has always been paid for, and a balance, which
-    -- is taken, always has the payment it was taken for to answer for it
-    edebited <- adjustBalanceTx (payInvoicePersonId params) Debit
-      (amount + reserve) Withdrawal Nothing now
-    case edebited of
-      -- nothing has been written, so there is nothing to undo
-      Left err -> return $! Left err
-      Right balanceAfter -> fmap (fmap (const balanceAfter))
-        $ recordPendingPaymentTx identity params paymentHashV amount reserve now
-  return $! either (const (Left dbQueryError)) id erecorded
+    -- is taken, always has the payment it was taken for to answer for it.
+    -- Nothing has been written when the debit fails, so there is nothing
+    -- to undo
+    balanceAfter <- ExceptT $ adjustBalanceTx (payInvoicePersonId params)
+      Debit (amount + reserve) Withdrawal Nothing now
+    _ <- ExceptT
+      $ recordPendingPaymentTx identity params paymentHashV amount reserve now
+    return $! balanceAfter
 
 -- | writes the payment down, in the transaction, which has already taken
 -- the balance for it
@@ -797,12 +802,12 @@ recordPendingPaymentTx identity params paymentHashV amount reserve now = do
 sendPayment
   :: BaseUrl
   -> Text
-  -> Pool SqlBackend
+  -> DBContext
   -> PayInvoiceParams
   -> PaymentHash
   -> Sats
   -> IO (Either CallstackError PaidInvoice)
-sendPayment url adminKey pool params paymentHashV balanceAfterDebit = do
+sendPayment url adminKey ctx params paymentHashV balanceAfterDebit = do
   let now = payInvoiceNow params
       amount = fromMaybe (Sats 0) (payInvoiceAmountSats params)
       reserve = payInvoiceFeeReserveSats params
@@ -828,7 +833,7 @@ sendPayment url adminKey pool params paymentHashV balanceAfterDebit = do
     -- the wallet says it did not make the payment, so everything, which
     -- was taken for it, goes back with the recording of that
     CallRefused err -> do
-      mbalance <- recordFailed pool (payInvoicePersonId params) paymentHashV
+      mbalance <- recordFailed ctx (payInvoicePersonId params) paymentHashV
         now (amount + reserve)
         balanceAfterDebit now
       return $! notMade err mbalance
@@ -845,12 +850,12 @@ sendPayment url adminKey pool params paymentHashV balanceAfterDebit = do
       -- while asking about this name answers about this attempt alone.
       -- Written whatever the answer says, as a payment, which is still
       -- going, is the one the scheduler has to ask about
-      recordCheckingId pool (payInvoicePersonId params) paymentHashV
+      recordCheckingId ctx (payInvoicePersonId params) paymentHashV
         (payInvoiceNow params) (LNBits.paymentResponseCheckingId answer)
       case LNBits.paymentResponseStatus answer of
         "success" -> do
           let fee = msatsToSats (LNBits.paymentResponseFeeMsats answer)
-          mbalance <- recordSettled pool (payInvoicePersonId params)
+          mbalance <- recordSettled ctx (payInvoicePersonId params)
             paymentHashV now fee reserve
             balanceAfterDebit now
           return $! case mbalance of
@@ -864,7 +869,7 @@ sendPayment url adminKey pool params paymentHashV balanceAfterDebit = do
               , paidInvoiceRecipientPersonId = Nothing
               }
         "failed" -> do
-          mbalance <- recordFailed pool (payInvoicePersonId params)
+          mbalance <- recordFailed ctx (payInvoicePersonId params)
             paymentHashV now (amount + reserve)
             balanceAfterDebit now
           return $! notMade walletPaymentNotMade mbalance
@@ -884,14 +889,14 @@ sendPayment url adminKey pool params paymentHashV balanceAfterDebit = do
 -- what bounds how often the payment is asked about, and it is owed to
 -- the row whether or not the answer named the attempt.
 recordCheckingId
-  :: Pool SqlBackend
+  :: DBContext
   -> PersonId
   -> PaymentHash
   -> POSIXTime
      -- ^ when the attempt this answer belongs to started
   -> Text
   -> IO ()
-recordCheckingId pool personKey paymentHashV startedAt checkingId = do
+recordCheckingId ctx personKey paymentHashV startedAt checkingId = do
       -- the moment this answer arrived, rather than the moment the
       -- payment was asked for: updatedAt is what the reconcile pass
       -- measures its interval from, and the request is older than the
@@ -900,7 +905,11 @@ recordCheckingId pool personKey paymentHashV startedAt checkingId = do
       -- while the wallet was still answering, becomes due again before
       -- the interval has passed
       now <- getPOSIXTime
-      _ <- eitherException $ flip runSqlPersistMPool pool $ updateWhereCount
+      -- the error is not answered: this procedure has none to answer with,
+      -- and a write, which did not land, only means the reconcile pass
+      -- asks about this payment before it needed to. The transaction logs
+      -- the failed query itself
+      _ <- withDBTransactionEitherIO ctx "recordCheckingId" $ updateWhereCount
         [ WalletPaymentPaymentHash ==. Just paymentHashV
         , WalletPaymentPersonId ==. personKey
         , WalletPaymentDirection ==. Outgoing
@@ -921,7 +930,7 @@ recordCheckingId pool personKey paymentHashV startedAt checkingId = do
 -- | records a payment as made, with the fee it cost. Answers whether this
 -- call is the one, which took the payment out of Pending
 recordSettled
-  :: Pool SqlBackend
+  :: DBContext
   -> PersonId
   -> PaymentHash
   -> POSIXTime
@@ -930,12 +939,12 @@ recordSettled
   -> Sats
   -> POSIXTime
   -> IO (Maybe Sats)
-recordSettled pool personKey paymentHashV startedAt fee reserve
+recordSettled ctx personKey paymentHashV startedAt fee reserve
     balanceAfterDebit now =
   -- a fee above the reserve is recorded rather than taken further: the
   -- sats are already gone and the account was told what it would pay. It
   -- is asked rather than subtracted, as Sats counts upwards only
-  finishPayment pool personKey paymentHashV startedAt Settled (Just fee)
+  finishPayment ctx personKey paymentHashV startedAt Settled (Just fee)
     (if fee > reserve then Sats 0 else reserve - fee)
     "the fee reserve, which the payment did not use" balanceAfterDebit now
 
@@ -944,7 +953,7 @@ recordSettled pool personKey paymentHashV startedAt fee reserve
 -- the account's once that is done, or 'Nothing' for a call, which is not
 -- the one, which took the payment out of Pending
 recordFailed
-  :: Pool SqlBackend
+  :: DBContext
   -> PersonId
   -> PaymentHash
   -> POSIXTime
@@ -952,8 +961,8 @@ recordFailed
   -> Sats
   -> POSIXTime
   -> IO (Maybe Sats)
-recordFailed pool personKey paymentHashV startedAt taken balanceAfterDebit now =
-  finishPayment pool personKey paymentHashV startedAt Failed Nothing taken
+recordFailed ctx personKey paymentHashV startedAt taken balanceAfterDebit now =
+  finishPayment ctx personKey paymentHashV startedAt Failed Nothing taken
     "a payment, which the wallet did not make" balanceAfterDebit now
 
 -- | takes a payment out of Pending and gives back the sats, which are no
@@ -966,7 +975,7 @@ recordFailed pool personKey paymentHashV startedAt taken balanceAfterDebit now =
 -- write never landed -- is the scheduler's to finish, and nothing is
 -- given back for it twice
 finishPayment
-  :: Pool SqlBackend
+  :: DBContext
   -> PersonId
   -> PaymentHash
   -> POSIXTime
@@ -977,10 +986,10 @@ finishPayment
   -> Sats
   -> POSIXTime
   -> IO (Maybe Sats)
-finishPayment pool personKey paymentHashV startedAt status mfee back reason
+finishPayment ctx personKey paymentHashV startedAt status mfee back reason
     balanceUnchanged
     now = do
-  edone <- eitherException $ flip runSqlPersistMPool pool $ do
+  edone <- withDBTransactionEitherIO ctx "finishPayment" $ do
     -- claimed in one write rather than read and then written: a read,
     -- which takes no lock, lets the payment be finished and taken up
     -- again between the two, and the write would then land on the new
