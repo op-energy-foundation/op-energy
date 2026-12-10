@@ -10,6 +10,11 @@
 {-# LANGUAGE OverloadedStrings          #-}
 module Main (main) where
 
+import           Control.Monad (when)
+import           Control.Monad.Trans.Except
+                 ( ExceptT, runExceptT
+                 )
+import           Data.Functor.Identity (Identity, runIdentity)
 import           Data.Int (Int64)
 import qualified Data.Text as T
 import           Data.Word (Word64)
@@ -29,6 +34,10 @@ import           OpEnergy.Account.Server.V1.Config
                  ( Config(..), defaultConfig, everifyWalletConfig
                  )
 import           OpEnergy.Account.Server.V1.Person (PersonId)
+import           OpEnergy.Error
+                 ( CallstackError, catchBreakT, breakT, failT
+                 , dbQueryError, insufficientBalance, describeError
+                 )
 import           OpEnergy.Account.Server.V1.Wallet.LNBits (msatsToSats)
 import           OpEnergy.Account.Server.V1.Wallet.Mock
                  ( invoiceIsPayable, payableInvoiceHash
@@ -63,6 +72,7 @@ main = hspec $ do
   describe "invoiceIsWrittenOff" invoiceIsWrittenOffSpec
   describe "everifyWalletConfig" everifyWalletConfigSpec
   describe "hasInvoiceSlot" hasInvoiceSlotSpec
+  describe "catchBreakT" catchBreakTSpec
 
 -- | the reserve is a share of the amount, rounded up, so a payment, which
 -- has an amount at all, always reserves something for a fee
@@ -481,3 +491,53 @@ hasInvoiceSlotSpec = do
 
   it "has no room at all when the limit is nothing" $
     hasInvoiceSlot 0 0 0 `shouldBe` False
+
+-- | what the error channel of a transaction block is supposed to do.
+--
+-- 'catchBreakT' runs a block whose error is @Either e r@: 'breakT' carries
+-- an answer and 'failT' carries a failure. The whole point is that the two
+-- never change places -- a failure must not arrive as an answer, and an
+-- answer must not arrive as a failure -- because the handlers, which use
+-- this, read "nothing found" and "the query failed" off exactly that
+-- distinction. Each direction is written down here, in 'Identity', so the
+-- mapping is checked without a database.
+catchBreakTSpec :: Spec
+catchBreakTSpec = do
+  it "gives a plain result back as a success" $
+    run (catchBreakT (return (7 :: Int))) `shouldBe` Right 7
+
+  it "gives a break back as a success" $
+    run (catchBreakT (breakT (7 :: Int))) `shouldBe` Right 7
+
+  it "gives a failure back as that error" $
+    run (catchBreakT (failT dbQueryError :: Block Int))
+      `shouldBe` Left (describeError dbQueryError)
+
+  it "never turns a failure into a success" $
+    run (catchBreakT (failT insufficientBalance :: Block Int))
+      `shouldBe` Left (describeError insufficientBalance)
+
+  it "stops the block at a break, leaving what follows undone" $
+    run (catchBreakT $ do
+          _ <- breakT (1 :: Int)
+          return 2) `shouldBe` Right 1
+
+  it "stops the block at a failure, leaving what follows undone" $
+    run (catchBreakT $ do
+          _ <- failT dbQueryError
+          return (2 :: Int))
+      `shouldBe` Left (describeError dbQueryError)
+
+  it "passes a break of the happy value through unchanged" $
+    run (catchBreakT $ do
+          when True $ breakT (99 :: Int)
+          return 0) `shouldBe` Right 99
+
+-- | a block of the shape 'catchBreakT' takes, in 'Identity'
+type Block r = ExceptT (Either CallstackError r) Identity r
+
+-- | runs one of those blocks the way a handler would, with the failure as
+-- the text it describes itself by: 'CallstackError' has no 'Show', and what
+-- matters here is which error came back rather than its representation
+run :: ExceptT CallstackError Identity r -> Either T.Text r
+run = either (Left . describeError) Right . runIdentity . runExceptT
