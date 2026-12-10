@@ -13,7 +13,7 @@
 {-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE TypeOperators              #-}
-module OpEnergy.Account.Server.V1.Wallet.LNBits.Client
+module LNBits.Client
   ( CreateInvoiceRequest(..)
   , PayInvoiceRequest(..)
   , DecodeRequest(..)

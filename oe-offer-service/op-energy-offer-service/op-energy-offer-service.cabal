@@ -35,7 +35,13 @@ library
                    , OpEnergy.Offer.Server.V1.AccountClient
                    , OpEnergy.Offer.Server.V1.NotificationClient
                    , OpEnergy.Offer.Server.V1.BlockspanClient
-                   , OpEnergy.Offer.Server.V1.Telegram.Client
+                   , Telegram.Client
+                   , Telegram.API.Response
+                   , Telegram.API.User
+                   , Telegram.API.Chat
+                   , Telegram.API.Message
+                   , Telegram.API.Update
+                   , Telegram.API.ChatMember
                    , OpEnergy.Offer.Server.V1.TelegramMessage
                    , OpEnergy.Offer.Server.V1.TelegramLink
                    , OpEnergy.Offer.Server.V1.TelegramMirror

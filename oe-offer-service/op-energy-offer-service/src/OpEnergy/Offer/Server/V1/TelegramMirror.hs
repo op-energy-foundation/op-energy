@@ -50,29 +50,28 @@ import           OpEnergy.Offer.Server.V1.Config
                  ( Config(..)
                  , TelegramBotToken(..)
                  )
-import           OpEnergy.Offer.Server.V1.Telegram.Client
+import           Telegram.Client
                  ( BotPath(..)
-                 , ChatMember(..)
                  , ChatMemberRequest(..)
                  , GetUpdatesRequest(..)
                  , SendMessageRequest(..)
-                 , Message(..)
-                 , TelegramChat(..)
-                 , TelegramUser(..)
-                 , Update(..)
                  , defaultGetUpdatesRequest
                  , getUpdates
                  , getChatMember
                  , botUserIdOf
                  , MessagePresence(..)
                  , messageStillThere
-                 , isGroupMessage
-                 , isPrivateMessage
                  , sendMessage
                  , resultOf
-                 , senderDisplayNameOf
                  , withTelegram
                  )
+import qualified Telegram.API.Chat as Chat
+import qualified Telegram.API.ChatMember as ChatMember
+import qualified Telegram.API.Message as Message
+import           Telegram.API.Update (Update)
+import qualified Telegram.API.Update as Update
+import qualified Telegram.API.User as User
+
 import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.Time (getCurrentTimeDB)
 import           OpEnergy.Offer.Server.V1.WebSocketService
@@ -201,7 +200,7 @@ reconcileDeadlineSeconds = 45
 --
 -- Example:
 --
--- > dueEvery 300 lastCheckedV (checkStillInGroup state token chatId)
+-- > dueEvery 300 lastCheckedV (checkStillInGroup state token chatId')
 dueEvery :: Double -> IORef (Maybe UTCTime) -> IO () -> IO ()
 dueEvery everySeconds lastRunV action = do
   now <- getCurrentTime
@@ -326,7 +325,7 @@ pollOnce token chatId' =
           -- every update read is covered, including the ones this
           -- service does not follow: leaving a gap would have telegram
           -- send them again on every poll, forever
-          newOffset = maximum (map updateId updates)
+          newOffset = maximum (map Update.update_id updates)
       -- the write and the announcing of it under one lock, which the
       -- moderator's delete takes as well: it writes its own row and
       -- publishes chat.deleted the same way, and interleaved the two put
@@ -418,28 +417,29 @@ pollOnce token chatId' =
 -- which is a photo or a sticker and which this feed has nothing to show
 -- for.
 mirroredOf :: TelegramChatID -> UTCTime -> Update -> Maybe MirroredMessage
-mirroredOf chatId' now update = case (updateMessage update, updateEditedMessage update) of
-  (Just message, _) -> fmap (\row -> MirroredMessage row False) (rowOf message)
-  (_, Just edited) -> fmap (\row -> MirroredMessage row True) (rowOf edited)
-  _ -> Nothing
+mirroredOf chatId' now update =
+  case (Update.message update, Update.edited_message update) of
+    (Just message, _) -> fmap (\row -> MirroredMessage row False) (rowOf message)
+    (_, Just edited) -> fmap (\row -> MirroredMessage row True) (rowOf edited)
+    _ -> Nothing
   where
     rowOf message = do
-      body <- messageText message
-      guard (isGroupMessage message)
-      guard (chatId (messageChat message) == chatId')
+      body <- Message.text message
+      guard (Message.isGroupMessage message)
+      guard (Chat.id (Message.chat message) == chatId')
       return $! TelegramGroupMessage
-        { telegramGroupMessageChatId = chatId (messageChat message)
-        , telegramGroupMessageMessageId = messageId message
-        , telegramGroupMessageUpdateId = updateId update
-        , telegramGroupMessageSenderId = fmap userId (messageFrom message)
+        { telegramGroupMessageChatId = Chat.id (Message.chat message)
+        , telegramGroupMessageMessageId = Message.message_id message
+        , telegramGroupMessageUpdateId = Update.update_id update
+        , telegramGroupMessageSenderId = fmap User.id (Message.from message)
         , telegramGroupMessageSenderUsername =
-            messageFrom message >>= userUsername
+            Message.from message >>= User.username
         , telegramGroupMessageSenderDisplayName = clampName
-            (senderDisplayNameOf message)
+            (Message.senderDisplayNameOf message)
         , telegramGroupMessageBody = body
-        , telegramGroupMessageSentAt = telegramTime (messageDate message)
+        , telegramGroupMessageSentAt = telegramTime (Message.date message)
         , telegramGroupMessageEditedAt =
-            fmap telegramTime (messageEditDate message)
+            fmap telegramTime (Message.edit_date message)
         , telegramGroupMessageDeletedAt = Nothing
         , telegramGroupMessageDeletedByUUID = Nothing
         , telegramGroupMessageCreatedAt = now
@@ -604,19 +604,19 @@ checkStillInGroup state token chatId' = do
     -- and every ban a moderator asks for is refused, and nothing else
     -- anywhere says why
     reportStanding member
-      | chatMemberStatus member /= "administrator" =
+      | ChatMember.status member /= "administrator" =
           runAppT state $ runLogging $ $(logWarn)
-            ( "checkStillInGroup: this bot is \"" <> chatMemberStatus member
+            ( "checkStillInGroup: this bot is \"" <> ChatMember.status member
             <> "\" in group " <> tshow chatId' <> " rather than an"
             <> " administrator, so a moderator cannot remove a message or a"
             <> " person from the website"
             )
-      | chatMemberCanDeleteMessages member /= Just True =
+      | ChatMember.can_delete_messages member /= Just True =
           runAppT state $ runLogging $ $(logWarn)
             ( "checkStillInGroup: this bot may not delete messages in group "
             <> tshow chatId' <> ", so a moderator's removal will be refused"
             )
-      | chatMemberCanRestrictMembers member /= Just True =
+      | ChatMember.can_restrict_members member /= Just True =
           runAppT state $ runLogging $ $(logWarn)
             ( "checkStillInGroup: this bot may not restrict members of group "
             <> tshow chatId' <> ", so a moderator's ban will be refused"
@@ -631,14 +631,14 @@ checkStillInGroup state token chatId' = do
 -- person by the pressing, and no name has to be typed or trusted.
 connectAttemptOf :: Update -> Maybe (TelegramChatID, TelegramUserID, Text)
 connectAttemptOf update = do
-  message <- updateMessage update
-  guard (isPrivateMessage message)
-  sender <- messageFrom message
-  body <- messageText message
+  message <- Update.message update
+  guard (Message.isPrivateMessage message)
+  sender <- Message.from message
+  body <- Message.text message
   code <- Text.stripPrefix "/start " (Text.strip body)
   let trimmed = Text.strip code
   guard (not (Text.null trimmed))
-  return (chatId (messageChat message), userId sender, trimmed)
+  return (Chat.id (Message.chat message), User.id sender, trimmed)
 
 -- | telegram's seconds since the epoch, as a time this service can store
 telegramTime :: Int64 -> UTCTime

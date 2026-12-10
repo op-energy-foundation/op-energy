@@ -10,24 +10,16 @@
  -
  - Telegram answers 200 with @ok: false@ for a refusal, so the body says
  - whether a call succeeded and the status code does not. 'resultOf' is what
- - reads that.
+ - reads that, and what telegram answered is a
+ - 'Telegram.API.Response.Response'.
  -}
 {-# LANGUAGE DataKinds                  #-}
 {-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE TypeOperators              #-}
-module OpEnergy.Offer.Server.V1.Telegram.Client
+module Telegram.Client
   ( BotPath(..)
-  , TelegramResponse(..)
   , resultOf
-  , Update(..)
-  , Message(..)
-  , TelegramUser(..)
-  , TelegramChat(..)
-  , ChatMember(..)
   , botUserIdOf
-  , senderDisplayNameOf
-  , isGroupMessage
-  , isPrivateMessage
   , GetUpdatesRequest(..)
   , defaultGetUpdatesRequest
   , ChatMessageRequest(..)
@@ -49,10 +41,10 @@ module OpEnergy.Offer.Server.V1.Telegram.Client
 
 import           Data.Aeson
 import           Data.Int (Int64)
-import           Data.Maybe (fromMaybe, isJust)
 import           Data.Proxy (Proxy(..))
 import           Data.Text (Text)
 import qualified Data.Text as Text
+import           Data.Maybe (fromMaybe)
 import           Data.Text.Show (tshow)
 import           Text.Read (readMaybe)
 
@@ -69,6 +61,12 @@ import           Servant.Client
                  , runClientM
                  )
 import           Servant.Client.Core (responseBody, responseStatusCode)
+
+import           Telegram.API.ChatMember (ChatMember)
+import           Telegram.API.Message (Message)
+import           Telegram.API.Response (Response)
+import qualified Telegram.API.Response as Response
+import           Telegram.API.Update (Update)
 
 import           Data.OpEnergy.Offer.API.V1.TelegramUserID
                  ( TelegramUserID(..)
@@ -87,145 +85,26 @@ newtype BotPath = BotPath Text
 instance ToHttpApiData BotPath where
   toUrlPiece (BotPath token) = "bot" <> token
 
--- | what every bot API method answers with.
---
--- @ok@ rather than the status code says whether the call succeeded, and a
--- refusal carries telegram's own description of it, which is safe to repeat:
--- it describes the refusal, not the request.
-data TelegramResponse a = TelegramResponse
-  { telegramOk :: Bool
-  , telegramResult :: Maybe a
-  , telegramErrorCode :: Maybe Int
-  , telegramDescription :: Maybe Text
-  }
-  deriving (Show, Eq)
-instance FromJSON a => FromJSON (TelegramResponse a) where
-  parseJSON = withObject "TelegramResponse" $ \v -> TelegramResponse
-    <$> v .: "ok"
-    <*> v .:? "result"
-    <*> v .:? "error_code"
-    <*> v .:? "description"
-
 -- | the result of a call, or the reason telegram gave for refusing it.
+--
+-- This is where telegram's envelope becomes one of this service's own
+-- errors, which is what keeps 'Telegram.API.Response' needing nothing from
+-- "OpEnergy.Error". A refusal carries telegram's own description, which is
+-- safe to repeat: it describes the refusal, not the request.
 --
 -- Example:
 --
 -- > resultOf response -- Left "Bad Request: message can't be deleted"
-resultOf :: TelegramResponse a -> Either CallstackError a
-resultOf response = case (telegramOk response, telegramResult response) of
-  (True, Just result) -> Right result
-  _ -> Left $! telegramRequestFailed $! fromMaybe
-    ("telegram refused the request" <> code)
-    (telegramDescription response)
+resultOf :: Response a -> Either CallstackError a
+resultOf response =
+  case (Response.ok response, Response.result response) of
+    (True, Just r) -> Right r
+    _ -> Left $! telegramRequestFailed $! fromMaybe
+      ("telegram refused the request" <> code)
+      (Response.description response)
   where
-    code = maybe "" (\c -> " (" <> tshow c <> ")") (telegramErrorCode response)
-
--- | an account, as telegram describes one.
---
--- @first_name@ is required and everything else is not: most accounts have no
--- username at all, which is why a username is never what a sender is shown
--- as or matched by.
-data TelegramUser = TelegramUser
-  { userId :: TelegramUserID
-  , userFirstName :: Text
-  , userLastName :: Maybe Text
-  , userUsername :: Maybe Text
-  }
-  deriving (Show, Eq)
--- built with the constructor rather than through the verifying 'FromJSON'
--- of 'TelegramUserID': these are telegram's own numbers arriving in its
--- answer, and an id it declined to explain must not fail the whole poll
-instance FromJSON TelegramUser where
-  parseJSON = withObject "TelegramUser" $ \v -> TelegramUser
-    <$> (TelegramUserID <$> v .: "id")
-    <*> v .: "first_name"
-    <*> v .:? "last_name"
-    <*> v .:? "username"
-
--- | a group, a channel or a one to one conversation with the bot. @type@ is
--- what tells them apart, and the mirror cares: a message in the group is
--- chat to be shown, a message in a private conversation is somebody talking
--- to the bot.
-data TelegramChat = TelegramChat
-  { chatId :: TelegramChatID
-  , chatType :: Text
-  , chatTitle :: Maybe Text
-  }
-  deriving (Show, Eq)
-instance FromJSON TelegramChat where
-  parseJSON = withObject "TelegramChat" $ \v -> TelegramChat
-    <$> v .: "id"
-    <*> v .: "type"
-    <*> v .:? "title"
-
--- | one message. A message sent by an anonymous administrator has no
--- @from@ at all and carries @sender_chat@, the group itself, instead.
-data Message = Message
-  { messageId :: Int64
-  , messageChat :: TelegramChat
-  , messageFrom :: Maybe TelegramUser
-  , messageSenderChat :: Maybe TelegramChat
-  , messageDate :: Int64
-  , messageEditDate :: Maybe Int64
-  , messageText :: Maybe Text
-  }
-  deriving (Show, Eq)
-instance FromJSON Message where
-  parseJSON = withObject "Message" $ \v -> do
-    messageIdV <- v .: "message_id"
-    chatV <- v .: "chat"
-    mfrom <- v .:? "from"
-    msenderChat <- v .:? "sender_chat"
-    dateV <- v .: "date"
-    meditDate <- v .:? "edit_date"
-    mtext <- v .:? "text"
-    return $! Message
-      { messageId = messageIdV
-      , messageChat = chatV
-      -- a message with a sender_chat was not sent by a person: it is an
-      -- anonymous administrator, or the group itself. telegram still fills
-      -- "from" in that case, with a stand-in account of its own called
-      -- "Group Anonymous Bot", for clients, which predate sender_chat.
-      -- Kept, it would be shown as the sender's name and offered as the
-      -- account to ban -- a shared stand-in, which belongs to nobody, so
-      -- banning it would catch every anonymous administrator at once and
-      -- the person, who actually spoke, not at all
-      , messageFrom = if isJust msenderChat then Nothing else mfrom
-      , messageSenderChat = msenderChat
-      , messageDate = dateV
-      , messageEditDate = meditDate
-      , messageText = mtext
-      }
-
--- | one update. @message@ and @edited_message@ are both absent from updates
--- this service does not follow, which are ignored rather than refused: the
--- offset still has to move past them.
-data Update = Update
-  { updateId :: TelegramUpdateID
-  , updateMessage :: Maybe Message
-  , updateEditedMessage :: Maybe Message
-  }
-  deriving (Show, Eq)
-instance FromJSON Update where
-  parseJSON = withObject "Update" $ \v -> Update
-    <$> v .: "update_id"
-    <*> v .:? "message"
-    <*> v .:? "edited_message"
-
--- | an account's standing in a chat, as @getChatMember@ answers it. Used to
--- find out whether the bot is still an administrator of the group it is
--- supposed to be mirroring.
-data ChatMember = ChatMember
-  { chatMemberStatus :: Text
-  , chatMemberCanDeleteMessages :: Maybe Bool
-  , chatMemberCanRestrictMembers :: Maybe Bool
-  }
-  deriving (Show, Eq)
-instance FromJSON ChatMember where
-  parseJSON = withObject "ChatMember" $ \v -> ChatMember
-    <$> v .: "status"
-    <*> v .:? "can_delete_messages"
-    <*> v .:? "can_restrict_members"
+    code = maybe "" (\c -> " (" <> tshow c <> ")")
+      (Response.error_code response)
 
 -- | the bot's own telegram id, which is the part of its token before the
 -- colon.
@@ -239,39 +118,6 @@ instance FromJSON ChatMember where
 botUserIdOf :: Text -> Maybe TelegramUserID
 botUserIdOf token = fmap TelegramUserID
   $! readMaybe (Text.unpack (Text.takeWhile (/= ':') token))
-
--- | the name a message is shown under.
---
--- @first_name@ is the only name telegram always has, so it is what a sender
--- is shown as, with the last name where there is one. A message with no
--- sender was sent by an anonymous administrator or by the group itself: it
--- carries the group instead, so the group's title is what it is shown
--- under. telegram does fill @from@ for those messages, with a stand-in
--- account of its own, but 'FromJSON' drops it there -- see 'Message' --
--- so what arrives here has a sender only where a person sent it.
---
--- Example:
---
--- > senderDisplayNameOf message -- "Some Name"
-senderDisplayNameOf :: Message -> Text
-senderDisplayNameOf message = case messageFrom message of
-  Just sender -> Text.unwords
-    $! filter (not . Text.null)
-    $! [ userFirstName sender, fromMaybe "" (userLastName sender) ]
-  Nothing -> fromMaybe "anonymous"
-    (messageSenderChat message >>= chatTitle)
-
--- | whether this message was said in a group, which is the only kind the
--- mirror shows. A channel is not one: in a channel only administrators may
--- post, so a channel is not somewhere traders talk to each other.
-isGroupMessage :: Message -> Bool
-isGroupMessage message =
-  chatType (messageChat message) `elem` [ "group", "supergroup" ]
-
--- | whether this message was said to the bot one to one, which is how an
--- account is connected.
-isPrivateMessage :: Message -> Bool
-isPrivateMessage message = chatType (messageChat message) == "private"
 
 -- | what a poll asks for.
 data GetUpdatesRequest = GetUpdatesRequest
@@ -363,58 +209,58 @@ type TelegramBotAPI
   = Capture "token" BotPath
     :> "getUpdates"
     :> ReqBody '[JSON] GetUpdatesRequest
-    :> Post '[JSON] (TelegramResponse [Update])
+    :> Post '[JSON] (Response [Update])
 
   :<|> Capture "token" BotPath
     :> "deleteMessage"
     :> ReqBody '[JSON] ChatMessageRequest
-    :> Post '[JSON] (TelegramResponse Bool)
+    :> Post '[JSON] (Response Bool)
 
   :<|> Capture "token" BotPath
     :> "banChatMember"
     :> ReqBody '[JSON] ChatMemberRequest
-    :> Post '[JSON] (TelegramResponse Bool)
+    :> Post '[JSON] (Response Bool)
 
   :<|> Capture "token" BotPath
     :> "getChatMember"
     :> ReqBody '[JSON] ChatMemberRequest
-    :> Post '[JSON] (TelegramResponse ChatMember)
+    :> Post '[JSON] (Response ChatMember)
 
 
   :<|> Capture "token" BotPath
     :> "sendMessage"
     :> ReqBody '[JSON] SendMessageRequest
-    :> Post '[JSON] (TelegramResponse Message)
+    :> Post '[JSON] (Response Message)
 
   :<|> Capture "token" BotPath
     :> "setMessageReaction"
     :> ReqBody '[JSON] ReactionRequest
-    :> Post '[JSON] (TelegramResponse Bool)
+    :> Post '[JSON] (Response Bool)
 
 getUpdates
   :: BotPath
   -> GetUpdatesRequest
-  -> ClientM (TelegramResponse [Update])
+  -> ClientM (Response [Update])
 deleteMessage
   :: BotPath
   -> ChatMessageRequest
-  -> ClientM (TelegramResponse Bool)
+  -> ClientM (Response Bool)
 banChatMember
   :: BotPath
   -> ChatMemberRequest
-  -> ClientM (TelegramResponse Bool)
+  -> ClientM (Response Bool)
 getChatMember
   :: BotPath
   -> ChatMemberRequest
-  -> ClientM (TelegramResponse ChatMember)
+  -> ClientM (Response ChatMember)
 sendMessage
   :: BotPath
   -> SendMessageRequest
-  -> ClientM (TelegramResponse Message)
+  -> ClientM (Response Message)
 setMessageReaction
   :: BotPath
   -> ReactionRequest
-  -> ClientM (TelegramResponse Bool)
+  -> ClientM (Response Bool)
 getUpdates
   :<|> deleteMessage
   :<|> banChatMember
@@ -495,8 +341,8 @@ withTelegramSaying
   :: FromJSON a
   => Manager
   -> BaseUrl
-  -> ClientM (TelegramResponse a)
-  -> IO (Either CallstackError (TelegramResponse a))
+  -> ClientM (Response a)
+  -> IO (Either CallstackError (Response a))
 withTelegramSaying manager url call = do
   eresult <- E.tryAny $ runClientM call (mkClientEnv manager url)
   return $! case eresult of
@@ -565,8 +411,8 @@ messageStillThere manager url path chatId' messageId' = do
     -- for a refusal, so the body is what says which, here as everywhere
     -- else in this module
     Right (Right response)
-      | telegramOk response -> MessageStillThere
-      | otherwise -> presenceOfDescription (telegramDescription response)
+      | Response.ok response -> MessageStillThere
+      | otherwise -> presenceOfDescription (Response.description response)
     Right (Left clientError) -> presenceOfRefusal clientError
 
 -- | reads one of telegram's refusals of the presence probe.
@@ -575,9 +421,9 @@ messageStillThere manager url path chatId' messageId' = do
 -- unlike a ClientError it can be read without printing the token.
 presenceOfRefusal :: ClientError -> MessagePresence
 presenceOfRefusal (FailureResponse _ response) =
-  case decode (responseBody response) :: Maybe (TelegramResponse Bool) of
+  case decode (responseBody response) :: Maybe (Response Bool) of
     Nothing -> MessagePresenceUnknown "telegram's refusal could not be read"
-    Just body -> presenceOfDescription (telegramDescription body)
+    Just body -> presenceOfDescription (Response.description body)
 presenceOfRefusal clientError =
   MessagePresenceUnknown (describeClientError clientError)
 
