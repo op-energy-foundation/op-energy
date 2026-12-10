@@ -93,12 +93,15 @@ takeWalletAttempt (WalletAttempts attemptsV) limit maxAccounts window now key =
           TVar.writeTVar attemptsV $! Map.insert key taken attempts
           return True
 
--- | drops the accounts, whose window is over -- which is what resets what
--- they are counted as having spent -- so the map holds the accounts, which
--- are spending now, rather than every account, which ever paid.
+-- | forgets the window of every account, whose window is over -- which is
+-- what resets what they are counted as having spent -- so the map holds the
+-- accounts, which are spending now, rather than every account, which ever
+-- paid. The map is the in-memory counter: no account is removed from the
+-- database here.
 --
--- Run from the scheduler: an account, which is dropped, is counted in a new
--- window the next time it asks, which is what it would get by staying
+-- Run from the scheduler: an account, whose window is forgotten, is counted
+-- in a new window the next time it asks, which is what it would get by
+-- staying
 forgetFinishedWindows
   :: MonadIO m
   => WalletAttempts
