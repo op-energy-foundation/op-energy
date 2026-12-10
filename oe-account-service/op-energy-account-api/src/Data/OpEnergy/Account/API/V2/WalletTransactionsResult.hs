@@ -18,8 +18,10 @@ import           Data.Typeable              (Typeable)
 import           Data.Word                  (Word32, Word64)
 import           Data.Aeson
 
+-- the type and its default only: naming a field of it unqualified would
+-- bring "id" into scope beside Prelude's, which that module warns about
 import           Data.OpEnergy.Account.API.V2.WalletTransaction
-                 ( WalletTransaction(..), defaultWalletTransaction
+                 ( WalletTransaction, defaultWalletTransaction
                  )
 
 -- | one page of wallet history, newest first
