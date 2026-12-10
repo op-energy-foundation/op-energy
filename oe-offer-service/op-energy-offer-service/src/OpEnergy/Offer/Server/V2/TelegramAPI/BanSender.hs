@@ -21,11 +21,13 @@ import           Control.Monad.Logger (logError, logInfo)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
-import           Data.Int (Int64)
 
 import           Servant (NoContent(..))
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID
+                 ( TelegramUserID
+                 )
 import           Data.Text.Show (tshow)
 
 import           OpEnergy.Offer.Server.V1.Class
@@ -44,7 +46,7 @@ import           OpEnergy.Error
 
 -- | POST a ban of one telegram account
 banSenderHandler
-  :: Int64
+  :: TelegramUserID
   -> AccountAPI.AccountToken
   -> AppM NoContent
 banSenderHandler telegramUserId token =
@@ -55,7 +57,7 @@ banSenderHandler telegramUserId token =
 
 -- | business logic for banning somebody from the group
 banSender
-  :: Int64
+  :: TelegramUserID
   -> AccountAPI.AccountToken
   -> AppM (Either CallstackError NoContent)
 banSender telegramUserId token =

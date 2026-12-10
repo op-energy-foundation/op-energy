@@ -29,6 +29,9 @@ library
                    , Data.OpEnergy.Offer.API.V1.OffersAPI
                    , Data.OpEnergy.Offer.API.V1.LiveMessage
                    , Data.OpEnergy.Offer.API.V1.TelegramMessageID
+                   , Data.OpEnergy.Offer.API.V1.TelegramUserID
+                   , Data.OpEnergy.Offer.API.V1.TelegramChatID
+                   , Data.OpEnergy.Offer.API.V1.TelegramUpdateID
                    , Data.OpEnergy.Offer.API.V1.TelegramMessageInfo
                    , Data.OpEnergy.Offer.API.V1.TelegramFeed
                    , Data.OpEnergy.Offer.API.V1.TelegramLinkStart

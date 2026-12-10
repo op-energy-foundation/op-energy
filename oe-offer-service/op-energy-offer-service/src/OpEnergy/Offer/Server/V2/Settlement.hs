@@ -179,8 +179,8 @@ settleContractLogging mediantimes contract@(Entity contractId contractVal) =
 rollbackSettlement
   :: (MonadIO m, MonadMonitor m)
   => ContractId
-  -> Word64
-     -- ^ the platform fee of the settlement, in sats
+  -> Sats
+     -- ^ the platform fee of the settlement
   -> UTCTime
   -> AppT m (Either CallstackError Bool)
 rollbackSettlement contractId feeSats now =
@@ -264,7 +264,7 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
       then return (False, False)
       else do
         ecredited <- lift
-          $ AccountClient.creditBalance winnerUUID (Sats payoutSats) Winnings
+          $ AccountClient.creditBalance winnerUUID payoutSats Winnings
               (Just (contractReference contractId))
         case ecredited of
           -- the account service has credited nothing and can credit it
@@ -283,7 +283,7 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
             lift $ runLogging $ $(logError)
               ( "contract " <> tshow (fromSqlKey contractId)
               <> ": the account service refused the payout of "
-              <> tshow payoutSats <> " sats to " <> tshow winnerUUID
+              <> tshow (unSats payoutSats) <> " sats to " <> tshow winnerUUID
               <> ", so its settlement was "
               <> ( case erolledBack of
                      Right True ->
@@ -303,7 +303,7 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
             lift $ runLogging $ case ecredited of
               Right _ -> $(logInfo)
                 ( "contract " <> tshow (fromSqlKey contractId) <> " settled: "
-                <> tshow winnerSide <> " won, " <> tshow payoutSats
+                <> tshow winnerSide <> " won, " <> tshow (unSats payoutSats)
                 <> " sats credited to " <> tshow winnerUUID
                 )
               Left err
@@ -311,7 +311,7 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
                   ( "contract " <> tshow (fromSqlKey contractId)
                   <> " settled (" <> tshow winnerSide <> " won) but the "
                   <> "account service does not have " <> tshow winnerUUID
-                  <> ", so its payout of " <> tshow payoutSats
+                  <> ", so its payout of " <> tshow (unSats payoutSats)
                   <> " sats was not made and can not be made by a later "
                   <> "tick either: the contract is left settled with its "
                   <> "winner unpaid, which needs manual reconciliation: "
@@ -321,7 +321,7 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
                   ( "contract " <> tshow (fromSqlKey contractId)
                   <> " settled (" <> tshow winnerSide
                   <> " won) but it is not known whether its payout of "
-                  <> tshow payoutSats <> " sats reached " <> tshow winnerUUID
+                  <> tshow (unSats payoutSats) <> " sats reached " <> tshow winnerUUID
                   <> " -- crediting again could pay it twice, so this needs "
                   <> "manual reconciliation: " <> describeError err
                   )
@@ -365,7 +365,7 @@ notifySettled
   => ContractId
   -> Contract
   -> OfferSide -- ^ the side, which won
-  -> Word64 -- ^ payout
+  -> Sats -- ^ payout
   -> Bool -- ^ whether the payout landed
   -> AppT m ()
 notifySettled contractId contractVal winnerSide payoutSats creditLanded = do
@@ -399,7 +399,7 @@ notifySettled contractId contractVal winnerSide payoutSats creditLanded = do
           ( if won
               then Text.concat
                 [ contractName, " (", role, ") won. +"
-                , groupedNumber payoutSats
+                , groupedNumber (unSats payoutSats)
                 , " sats credited. Block ", blockText, "."
                 ]
               else Text.concat

@@ -5,13 +5,15 @@ import           Data.Char (isDigit)
 import           Data.Text (Text)
 import qualified Data.Text as Text
 import           Data.Maybe
-import           Data.Int (Int64)
-import           Data.Word (Word64)
 import           Control.Monad (when)
 import qualified Data.List as List
 import qualified Data.ByteString.Char8 as BS
 import qualified System.Environment as E
 import           Data.OpEnergy.API.V1.Positive
+import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
+import           Data.OpEnergy.Offer.API.V1.TelegramChatID
+                 ( TelegramChatID
+                 )
 import qualified Data.OpEnergy.Offer.API.V1.Constants as C
 import           Control.Monad.Catch
 import           Control.Monad.Logger(LogLevel(..))
@@ -99,7 +101,7 @@ data Config = Config
   , configBlockspanURL :: BaseUrl
     -- ^ base URL of blockspan service's HTTP API, used to get the
     -- mediantime of a contract's target block during settlement
-  , configPlatformFeeSats :: Word64
+  , configPlatformFeeSats :: Sats
     -- ^ fee deducted from the pot of every settled contract. Defaults to
     -- 'C.platformFeeSats', the amount the API tells its clients, so a
     -- deployment, which does not set it, settles by that amount
@@ -109,7 +111,7 @@ data Config = Config
     -- follows any group. A deployment without a telegram group is a
     -- deployment, which has no token to give, so this is left out of the
     -- defaults rather than failing the service
-  , configTelegramChatId :: Maybe Int64
+  , configTelegramChatId :: Maybe TelegramChatID
     -- ^ the group the bot follows. Negative, as telegram's group ids are.
     -- Nothing switches the mirror off, as a missing token does
   , configTelegramPollTimeoutSecs :: Positive Int
@@ -155,8 +157,8 @@ instance FromJSON Config where
 -- Example: PLATFORM_FEE_SATS of 100000 fails with the pot of 100000 sats.
 verifyFees :: MonadFail m => Config -> m Config
 verifyFees config = do
-  when (configPlatformFeeSats config >= C.totalPotSats) $ fail
-    ( "PLATFORM_FEE_SATS of " <> show (configPlatformFeeSats config)
+  when (unSats (configPlatformFeeSats config) >= C.totalPotSats) $ fail
+    ( "PLATFORM_FEE_SATS of " <> show (unSats (configPlatformFeeSats config))
     <> " sats must be smaller than the contract pot of "
     <> show C.totalPotSats <> " sats"
     )
@@ -178,7 +180,7 @@ defaultConfig = Config
   , configInternalServiceSharedSecret = error "defaultConfig: you are missing INTERNAL_SERVICE_SHARED_SECRET from config -- must match oe-account-service's own value. Generate with \"dd if=/dev/urandom bs=1 count=32 2>/dev/null | base64 -w 0\" command"
   , configBlockspanWebsocketURL = BaseUrl Http "127.0.0.1" 8999 "/api/v1/ws"
   , configBlockspanURL = BaseUrl Http "127.0.0.1" 8999 ""
-  , configPlatformFeeSats = C.platformFeeSats
+  , configPlatformFeeSats = Sats C.platformFeeSats
   , configTelegramBotToken = Nothing
   , configTelegramChatId = Nothing
   , configTelegramPollTimeoutSecs = verifyPositive 25

@@ -17,21 +17,23 @@ import qualified Data.Text.Encoding as TE
 
 import qualified Crypto.Hash.SHA256 as SHA256
 
-import           OpEnergy.Account.Server.V1.Config (Config(..))
 import           OpEnergy.Account.Server.V1.Class (AppT, State(..))
 
 import           OpEnergy.Error (CallstackError, invalidServiceSecret)
 
 -- | validates the X-Internal-Service-Secret header against the configured
 -- secret. Uses hash-then-compare to avoid timing side-channels on the raw
--- secret value. The expected hash is derived from config on every call;
--- caching it in State is a mid-term optimisation.
+-- secret value.
+--
+-- The expected hash is 'internalServiceSecretHash', taken once when the
+-- state is built: the configured secret does not change while the service
+-- runs, so hashing it again on every internal call only repeats the same
+-- work.
 checkInternalServiceSecret
   :: Monad m
   => Text
   -> ExceptT CallstackError (AppT m) ()
 checkInternalServiceSecret secret = do
-  State{ config = Config{ configInternalServiceSharedSecret = expected } } <- lift ask
-  let expectedHash = SHA256.hash (TE.encodeUtf8 expected)
-      actualHash   = SHA256.hash (TE.encodeUtf8 secret)
+  State{ internalServiceSecretHash = expectedHash } <- lift ask
+  let actualHash = SHA256.hash (TE.encodeUtf8 secret)
   when (expectedHash /= actualHash) $ throwE invalidServiceSecret

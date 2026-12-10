@@ -68,7 +68,7 @@ post token PostOfferRequest{..} =
   -- stake, which does not cover the fee, leaves the taker's side nothing to
   -- win: the taker's stake is the rest of the pot, which is then as large as
   -- the payout. The smallest stake above that is the fee plus minStakeSats
-  let minStakeSats = platformFeeSats + C.minStakeSats
+  let minStakeSats = unSats platformFeeSats + C.minStakeSats
   when (makerStakeSats < minStakeSats || makerStakeSats > C.maxStakeSats) $
     throwE $ invalidRequest ("makerStakeSats must be between " <> tshow minStakeSats <> " and " <> tshow C.maxStakeSats)
   when (blockRate <= 0) $
@@ -103,8 +103,11 @@ post token PostOfferRequest{..} =
           , offerMtpCutoffEpoch = mtpCutoffEpoch
           , offerSide = side
           , offerValidTillBlock = validTillBlock
-          , offerMakerStakeSats = makerStakeSats
-          , offerTakerStakeSats = takerStakeSatsV
+          -- the request carries the stakes as bare numbers while the
+          -- model holds them as Sats, so they are wrapped here: this is
+          -- the glue between the API type and the model
+          , offerMakerStakeSats = Sats makerStakeSats
+          , offerTakerStakeSats = Sats takerStakeSatsV
           , offerBlockRate = blockRate
           , offerTotalContracts = verifyNatural (fromIntegral totalContracts)
           , offerMatchedCount = verifyNatural 0

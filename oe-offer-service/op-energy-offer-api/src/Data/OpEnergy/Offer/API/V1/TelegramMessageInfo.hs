@@ -22,10 +22,12 @@ import           Control.Lens
 import           GHC.Generics
 import           Data.Typeable              (Typeable)
 import           Data.Aeson
-import           Data.Int                   (Int64)
 import           Data.Text                  (Text)
 import           Data.Time.Clock            (UTCTime)
 
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID
+                 ( TelegramUserID(..)
+                 )
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID
                  , defaultTelegramMessageID
@@ -42,7 +44,7 @@ data TelegramMessageInfo = TelegramMessageInfo
     -- ^ their op energy name, where they have connected their telegram to
     -- an account. Absent for everyone else, which is most senders, so a
     -- feed row has to read properly with only 'senderName'
-  , senderId :: Maybe Int64
+  , senderId :: Maybe TelegramUserID
     -- ^ telegram's id for the sender, which is what banning them takes.
     -- Absent for an anonymous administrator, who cannot be banned
   , body :: Text
@@ -62,7 +64,7 @@ defaultTelegramMessageInfo = TelegramMessageInfo
   { messageId = defaultTelegramMessageID
   , senderName = "Naimish"
   , senderDisplayName = Just "blur_inject_439"
-  , senderId = Just 775566
+  , senderId = Just (TelegramUserID 775566)
   , body = "good luck"
   , sentAt = read "2026-11-20 12:00:00 UTC"
   , editedAt = Nothing

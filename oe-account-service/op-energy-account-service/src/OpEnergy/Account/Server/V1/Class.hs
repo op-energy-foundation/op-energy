@@ -4,8 +4,10 @@
 {-# LANGUAGE TemplateHaskell #-}
 module OpEnergy.Account.Server.V1.Class where
 
+import           Data.ByteString(ByteString)
 import           Data.Text(Text)
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as TE
 import           Data.Map(Map)
 import qualified Control.Concurrent.STM as STM
 import           Control.Concurrent.STM.TVar (TVar)
@@ -19,6 +21,8 @@ import           Servant (Handler )
 import           Data.Pool(Pool)
 import           Database.Persist.Postgresql (SqlBackend, runSqlPersistMPool)
 import           Control.Monad.Trans.Resource
+
+import qualified Crypto.Hash.SHA256 as SHA256
 
 import           Prometheus(MonadMonitor(..))
 import qualified Prometheus as P
@@ -64,6 +68,13 @@ data State = State
   -- ^ how many payments each account has attempted in the window, which
   -- counts them, so one account can not decide how often this service
   -- calls the wallet
+  , internalServiceSecretHash :: ByteString
+  -- ^ SHA256 of 'configInternalServiceSharedSecret', taken once here
+  -- rather than on every internal call: the configured secret does not
+  -- change while the service runs. The comparison, which guards the
+  -- service-to-service endpoints, is of two hashes rather than of the
+  -- secrets themselves, so what the time it takes can tell a caller is a
+  -- prefix of a hash rather than a prefix of the secret
   , callStack :: Text
   -- ^ dot separated labels
   }
@@ -87,6 +98,8 @@ defaultState config metrics logFunc accountDBPool = do
     , blockTimeState = blockTimeState
     , wallet = walletV
     , walletAttempts = walletAttemptsV
+    , internalServiceSecretHash = SHA256.hash $! TE.encodeUtf8
+        $! configInternalServiceSharedSecret config
     , callStack = ""
     }
 

@@ -70,6 +70,15 @@ import           Servant.Client
                  )
 import           Servant.Client.Core (responseBody, responseStatusCode)
 
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID
+                 ( TelegramUserID(..)
+                 )
+import           Data.OpEnergy.Offer.API.V1.TelegramChatID
+                 ( TelegramChatID
+                 )
+import           Data.OpEnergy.Offer.API.V1.TelegramUpdateID
+                 ( TelegramUpdateID
+                 )
 import           OpEnergy.Error (CallstackError, telegramRequestFailed)
 
 -- | the first path segment of every bot API URL: the literal @bot@ followed
@@ -117,15 +126,18 @@ resultOf response = case (telegramOk response, telegramResult response) of
 -- username at all, which is why a username is never what a sender is shown
 -- as or matched by.
 data TelegramUser = TelegramUser
-  { userId :: Int64
+  { userId :: TelegramUserID
   , userFirstName :: Text
   , userLastName :: Maybe Text
   , userUsername :: Maybe Text
   }
   deriving (Show, Eq)
+-- built with the constructor rather than through the verifying 'FromJSON'
+-- of 'TelegramUserID': these are telegram's own numbers arriving in its
+-- answer, and an id it declined to explain must not fail the whole poll
 instance FromJSON TelegramUser where
   parseJSON = withObject "TelegramUser" $ \v -> TelegramUser
-    <$> v .: "id"
+    <$> (TelegramUserID <$> v .: "id")
     <*> v .: "first_name"
     <*> v .:? "last_name"
     <*> v .:? "username"
@@ -135,7 +147,7 @@ instance FromJSON TelegramUser where
 -- chat to be shown, a message in a private conversation is somebody talking
 -- to the bot.
 data TelegramChat = TelegramChat
-  { chatId :: Int64
+  { chatId :: TelegramChatID
   , chatType :: Text
   , chatTitle :: Maybe Text
   }
@@ -189,7 +201,7 @@ instance FromJSON Message where
 -- this service does not follow, which are ignored rather than refused: the
 -- offset still has to move past them.
 data Update = Update
-  { updateId :: Int64
+  { updateId :: TelegramUpdateID
   , updateMessage :: Maybe Message
   , updateEditedMessage :: Maybe Message
   }
@@ -224,9 +236,9 @@ instance FromJSON ChatMember where
 -- Example:
 --
 -- > botUserIdOf "7123456789:AAE..." -- Just 7123456789
-botUserIdOf :: Text -> Maybe Int64
-botUserIdOf token =
-  readMaybe (Text.unpack (Text.takeWhile (/= ':') token))
+botUserIdOf :: Text -> Maybe TelegramUserID
+botUserIdOf token = fmap TelegramUserID
+  $! readMaybe (Text.unpack (Text.takeWhile (/= ':') token))
 
 -- | the name a message is shown under.
 --
@@ -263,7 +275,7 @@ isPrivateMessage message = chatType (messageChat message) == "private"
 
 -- | what a poll asks for.
 data GetUpdatesRequest = GetUpdatesRequest
-  { getUpdatesOffset :: Maybe Int64
+  { getUpdatesOffset :: Maybe TelegramUpdateID
     -- ^ one past the highest update already received. Nothing asks for
     -- whatever telegram still holds, which is at most 24 hours of it
   , getUpdatesLimit :: Int
@@ -293,7 +305,7 @@ defaultGetUpdatesRequest = GetUpdatesRequest
 
 -- | names one message of one chat, which is what deleting takes.
 data ChatMessageRequest = ChatMessageRequest
-  { chatMessageChatId :: Int64
+  { chatMessageChatId :: TelegramChatID
   , chatMessageMessageId :: Int64
   }
   deriving (Show, Eq)
@@ -306,8 +318,8 @@ instance ToJSON ChatMessageRequest where
 -- | names one account of one chat, which is what banning and asking after a
 -- member both take.
 data ChatMemberRequest = ChatMemberRequest
-  { chatMemberChatId :: Int64
-  , chatMemberUserId :: Int64
+  { chatMemberChatId :: TelegramChatID
+  , chatMemberUserId :: TelegramUserID
   }
   deriving (Show, Eq)
 instance ToJSON ChatMemberRequest where
@@ -320,7 +332,7 @@ instance ToJSON ChatMemberRequest where
 -- to answer a connect attempt: pressing Start and being told nothing is
 -- indistinguishable from pressing Start and it not having worked.
 data SendMessageRequest = SendMessageRequest
-  { sendMessageChatId :: Int64
+  { sendMessageChatId :: TelegramChatID
   , sendMessageText :: Text
   }
   deriving (Show, Eq)
@@ -328,7 +340,7 @@ data SendMessageRequest = SendMessageRequest
 -- empty and is not a field: this call is never meant to succeed, only to be
 -- refused in one of two ways. See 'messageStillThere'.
 data ReactionRequest = ReactionRequest
-  { reactionChatId :: Int64
+  { reactionChatId :: TelegramChatID
   , reactionMessageId :: Int64
   }
   deriving (Show, Eq)
@@ -538,7 +550,7 @@ messageStillThere
   :: Manager
   -> BaseUrl
   -> BotPath
-  -> Int64
+  -> TelegramChatID
   -> Int64
   -> IO MessagePresence
 messageStillThere manager url path chatId' messageId' = do

@@ -12,7 +12,6 @@ module Data.OpEnergy.Offer.API.V1.TelegramAPI
   ( TelegramAPI
   ) where
 
-import           Data.Int (Int64)
 import           Servant.API
 
 import           Data.OpEnergy.API.V1.Positive (Positive)
@@ -25,6 +24,9 @@ import           Data.OpEnergy.Offer.API.V1.TelegramLinkStart
                  )
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID
+                 )
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID
+                 ( TelegramUserID
                  )
 
 -- | the trade chat's endpoints
@@ -106,7 +108,7 @@ type TelegramAPI
 
   :<|> "senders"
     :> Capture' '[ Description "telegram's id for the sender to ban" ]
-       "telegramUserId" Int64
+       "telegramUserId" TelegramUserID
     :> "ban"
     :> Header'
        '[ Required

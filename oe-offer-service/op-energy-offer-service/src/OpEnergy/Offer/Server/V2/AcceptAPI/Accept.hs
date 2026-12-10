@@ -99,7 +99,7 @@ accept idText token =
   -- change's events are published in the order of the changes
   acceptedEntity <- withLiveEventOrderE $ do
     takerBalance <- ExceptT $ AccountClient.deductBalance takerUUIDV
-      (Sats (offerTakerStakeSats offerVal)) Stake (Just (offerReference key))
+      (offerTakerStakeSats offerVal) Stake (Just (offerReference key))
 
     now <- getCurrentTimeDB
     let contractRow = Contract
@@ -154,7 +154,7 @@ accept idText token =
     let refundTaker :: Text -> ExceptT CallstackError (AppT IO) ()
         refundTaker reason = do
           ecredited <- lift $ AccountClient.creditBalance takerUUIDV
-            (Sats (offerTakerStakeSats offerVal)) Refund
+            (offerTakerStakeSats offerVal) Refund
             (Just (offerReference key))
           case ecredited of
             Right _ -> return ()
@@ -162,7 +162,7 @@ accept idText token =
               ( "accept: " <> reason <> " for offer "
               <> T.pack (show (fromSqlKey key))
               <> " but refund of "
-              <> T.pack (show (offerTakerStakeSats offerVal))
+              <> T.pack (show (unSats (offerTakerStakeSats offerVal)))
               <> " sats failed, needs manual reconciliation: "
               <> describeError err
               )
@@ -198,7 +198,7 @@ accept idText token =
                 <> ", and whether it committed could not be read: "
                 <> describeError lookupErr
                 <> ", so the taker's stake of "
-                <> T.pack (show (offerTakerStakeSats offerVal))
+                <> T.pack (show (unSats (offerTakerStakeSats offerVal)))
                 <> " sats is kept and needs manual reconciliation"
                 )
               throwE txErr
