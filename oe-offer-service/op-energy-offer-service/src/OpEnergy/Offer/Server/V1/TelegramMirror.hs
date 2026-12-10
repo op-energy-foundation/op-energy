@@ -431,8 +431,7 @@ mirroredOf chatId' now update = case (updateMessage update, updateEditedMessage 
         { telegramGroupMessageChatId = chatId (messageChat message)
         , telegramGroupMessageMessageId = messageId message
         , telegramGroupMessageUpdateId = updateId update
-        , telegramGroupMessageSenderId =
-            fmap (TelegramUserID . userId) (messageFrom message)
+        , telegramGroupMessageSenderId = fmap userId (messageFrom message)
         , telegramGroupMessageSenderUsername =
             messageFrom message >>= userUsername
         , telegramGroupMessageSenderDisplayName = clampName
@@ -589,7 +588,7 @@ checkStillInGroup state token chatId' = do
     Just botUserId -> do
       eresponse <- withTelegram manager apiURL
         $ getChatMember (BotPath (unTelegramBotToken token))
-            (ChatMemberRequest chatId' (TelegramUserID botUserId))
+            (ChatMemberRequest chatId' botUserId)
       case eresponse >>= resultOf of
         Left err -> runAppT state $ runLogging $ $(logWarn)
           ( "checkStillInGroup: telegram will not say what this bot is in"
@@ -639,11 +638,7 @@ connectAttemptOf update = do
   code <- Text.stripPrefix "/start " (Text.strip body)
   let trimmed = Text.strip code
   guard (not (Text.null trimmed))
-  return
-    ( chatId (messageChat message)
-    , TelegramUserID (userId sender)
-    , trimmed
-    )
+  return (chatId (messageChat message), userId sender, trimmed)
 
 -- | telegram's seconds since the epoch, as a time this service can store
 telegramTime :: Int64 -> UTCTime

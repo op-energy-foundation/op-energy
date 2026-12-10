@@ -39,9 +39,9 @@ module OpEnergy.Error
   , telegramNotConfigured
   ) where
 
+import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
 import           Data.Text(Text)
 import qualified Data.Text as Text
-import           Data.Word(Word64)
 
 import           Control.Monad.Error.Class(MonadError)
 import           Control.Monad.Trans.Except(ExceptT(..), runExceptT, throwE)
@@ -89,13 +89,14 @@ instance Show BadRequestError where
 data InternalError
   = Unspecified Text
   | DBQueryError
-  | PotDoesNotCoverFee Word64 Word64
+  | PotDoesNotCoverFee Sats Sats
     -- ^ pot of a contract and the platform fee, both in sats
 instance Show InternalError where
   show DBQueryError = "DB query failed"
   show (PotDoesNotCoverFee potSats feeSats) =
-    "contract pot of " ++ show potSats ++ " sats does not cover the platform fee of "
-    ++ show feeSats ++ " sats"
+    "contract pot of " ++ show (unSats potSats)
+    ++ " sats does not cover the platform fee of "
+    ++ show (unSats feeSats) ++ " sats"
   show (Unspecified description) = "Internal error: " ++ Text.unpack description
 
 data Error
@@ -129,7 +130,7 @@ unspecified :: Text -> CallstackError
 unspecified = CallstackError "" . Internal . Unspecified
 dbQueryError :: CallstackError
 dbQueryError = CallstackError "" $! Internal DBQueryError
-potDoesNotCoverFee :: Word64 -> Word64 -> CallstackError
+potDoesNotCoverFee :: Sats -> Sats -> CallstackError
 potDoesNotCoverFee potSats feeSats = CallstackError "" $! Internal $! PotDoesNotCoverFee potSats feeSats
 
 accountServiceUnavailable :: Text -> CallstackError

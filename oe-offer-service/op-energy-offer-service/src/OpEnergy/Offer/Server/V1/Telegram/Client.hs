@@ -71,7 +71,7 @@ import           Servant.Client
 import           Servant.Client.Core (responseBody, responseStatusCode)
 
 import           Data.OpEnergy.Offer.API.V1.TelegramUserID
-                 ( TelegramUserID
+                 ( TelegramUserID(..)
                  )
 import           Data.OpEnergy.Offer.API.V1.TelegramChatID
                  ( TelegramChatID
@@ -126,15 +126,18 @@ resultOf response = case (telegramOk response, telegramResult response) of
 -- username at all, which is why a username is never what a sender is shown
 -- as or matched by.
 data TelegramUser = TelegramUser
-  { userId :: Int64
+  { userId :: TelegramUserID
   , userFirstName :: Text
   , userLastName :: Maybe Text
   , userUsername :: Maybe Text
   }
   deriving (Show, Eq)
+-- built with the constructor rather than through the verifying 'FromJSON'
+-- of 'TelegramUserID': these are telegram's own numbers arriving in its
+-- answer, and an id it declined to explain must not fail the whole poll
 instance FromJSON TelegramUser where
   parseJSON = withObject "TelegramUser" $ \v -> TelegramUser
-    <$> v .: "id"
+    <$> (TelegramUserID <$> v .: "id")
     <*> v .: "first_name"
     <*> v .:? "last_name"
     <*> v .:? "username"
@@ -233,9 +236,9 @@ instance FromJSON ChatMember where
 -- Example:
 --
 -- > botUserIdOf "7123456789:AAE..." -- Just 7123456789
-botUserIdOf :: Text -> Maybe Int64
-botUserIdOf token =
-  readMaybe (Text.unpack (Text.takeWhile (/= ':') token))
+botUserIdOf :: Text -> Maybe TelegramUserID
+botUserIdOf token = fmap TelegramUserID
+  $! readMaybe (Text.unpack (Text.takeWhile (/= ':') token))
 
 -- | the name a message is shown under.
 --
