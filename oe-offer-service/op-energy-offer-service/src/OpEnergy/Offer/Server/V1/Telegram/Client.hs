@@ -252,7 +252,7 @@ botUserIdOf token = fmap TelegramUserID
 --
 -- Example:
 --
--- > senderDisplayNameOf message -- "Naimish V"
+-- > senderDisplayNameOf message -- "Some Name"
 senderDisplayNameOf :: Message -> Text
 senderDisplayNameOf message = case messageFrom message of
   Just sender -> Text.unwords
