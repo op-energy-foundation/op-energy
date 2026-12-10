@@ -49,7 +49,9 @@ import           Database.Persist.TH
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Data.OpEnergy.Offer.API.V1.TelegramUserID(TelegramUserID)
--- the PersistField instances of TelegramUserID, which the model needs
+
+-- the PersistField instances of the telegram id wrappers, which the
+-- model below needs
 import           OpEnergy.Offer.Server.V1.TelegramIDs()
 
 share [mkPersist sqlSettings, mkMigrate "migrateTelegramLink"] [persistLowerCase|

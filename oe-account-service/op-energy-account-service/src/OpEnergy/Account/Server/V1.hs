@@ -94,10 +94,10 @@ dropStaleInvoiceSlots = do
       <> "stopped counting"
       )
 
--- | forgets the payment attempt window of every account, whose window is
--- over, so what counts them holds the accounts, which are paying now, rather
--- than every account, which ever paid. An in-memory counter: no account is
--- removed from the database here
+-- | forgets the payment attempt window of every account whose window is
+-- over, so the counter holds only the accounts, which are paying now,
+-- rather than every account, which ever paid. An in-memory counter: no
+-- account is removed from the database here.
 forgetSpentPayAttempts :: MonadIO m => AppT m ()
 forgetSpentPayAttempts = do
   State{ config = config, walletAttempts = attemptsV } <- ask

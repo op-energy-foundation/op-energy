@@ -57,7 +57,9 @@ import           Data.Text(Text)
 import qualified Data.Text as Text
 
 import           Control.Monad.Error.Class(MonadError)
-import           Control.Monad.Trans.Except(ExceptT(..), runExceptT, throwE)
+import           Control.Monad.Trans.Except
+                 ( ExceptT, mapExceptT, runExceptT, throwE
+                 )
 import           Control.Exception.Safe (SomeException)
 import qualified Control.Exception.Safe as E
 
@@ -358,13 +360,13 @@ runExceptPrefixT prefix payload = do
     eret
 
 -- | runs a block, which may stop early with an answer rather than with an
--- error, and gives the answer back as a success.
+-- error, and gives that answer back as a success.
 --
--- The error of such a block is @Either CallstackError r@: 'failT' carries a
--- real failure and 'breakT' carries an answer, which the rest of the block
--- has nothing left to add to. It is the way out of a chain of nested
--- @case@ and @if@, where every branch, which is not the happy one, only
--- says "this is the answer, stop here".
+-- The error type of such a block is @Either e r@: 'failT' carries a real
+-- failure and 'breakT' carries an answer, which the rest of the block has
+-- nothing to add to. It is the way out of a chain of nested @case@ and
+-- @if@ expressions where every branch but the happy one only says "this is
+-- the answer, stop here".
 --
 -- Example:
 --
@@ -377,23 +379,29 @@ runExceptPrefixT prefix payload = do
 -- @
 catchBreakT
   :: Monad m
-  => ExceptT (Either CallstackError r) m r
-  -> ExceptT CallstackError m r
-catchBreakT payload = ExceptT $! do
-  eret <- runExceptT payload
-  -- a break is already an @Either CallstackError r@ and passes through as
-  -- it is, a plain success is wrapped: so the only Left, which comes out
-  -- of here, is the one 'failT' put in
-  return $! either id Right eret
+  => ExceptT (Either e r) m r
+  -> ExceptT e m r
+-- a break already carries an @Either e r@ and passes through as it is,
+-- while a plain success is wrapped; so the only @Left@, which leaves here,
+-- is the one 'failT' put in
+catchBreakT = mapExceptT (fmap (either id Right))
 
--- | stops the block of a 'catchBreakT' with the given answer, which the
--- caller is given as a success
-breakT :: Monad m => r -> ExceptT (Either CallstackError r) m a
+-- | stops the block of a 'catchBreakT' with the given answer, which its
+-- caller is given as a success.
+--
+-- Example:
+--
+-- > when (claimed /= 1) $ breakT Nothing
+breakT :: Monad m => r -> ExceptT (Either e r) m a
 breakT = throwE . Right
 
--- | stops the block of a 'catchBreakT' with a real failure, which the
--- caller is given as an error
-failT :: Monad m => CallstackError -> ExceptT (Either CallstackError r) m a
+-- | stops the block of a 'catchBreakT' with a real failure, which its
+-- caller is given as an error.
+--
+-- Example:
+--
+-- > either failT return ebalance
+failT :: Monad m => e -> ExceptT (Either e r) m a
 failT = throwE . Left
 
 -- | this functions's goal is to handle possible exception into @Either@ type

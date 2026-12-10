@@ -62,6 +62,7 @@ import           OpEnergy.Error
                  ( CallstackError, describeError
                  , catchBreakT, breakT, failT
                  )
+import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
 -- | credits the account of an incoming payment, unless it has been credited
 -- already. Returns the balance it produced, or Nothing when somebody else
@@ -105,9 +106,8 @@ creditDepositOnceTx personKey paymentHash now = runExceptT $ catchBreakT $ do
     []
   -- nothing to credit is an answer rather than a failure, and so is
   -- somebody else having claimed the row: both stop here with Nothing,
-  -- which is what 'breakT' is for. Flat, rather than a case inside an if
-  -- inside a case
-  Entity key payment <- maybe (breakT Nothing) return mwaiting
+  -- which is what 'breakT' is for
+  Entity key payment <- exceptTMaybeT (Right Nothing) $! return mwaiting
   claimed <- lift $ updateWhereCount
     [ WalletPaymentId ==. key
     , WalletPaymentCreditedAt ==. Nothing

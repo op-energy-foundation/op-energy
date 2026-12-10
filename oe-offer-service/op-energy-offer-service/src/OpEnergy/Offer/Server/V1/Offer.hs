@@ -39,8 +39,6 @@ import           Database.Persist.Sql
 import           Data.OpEnergy.API.V1.Natural(Natural, fromNatural)
 import           Data.OpEnergy.API.V1.Block(BlockHeight)
 import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
--- the PersistField instances of Sats, which the models below need
-import           OpEnergy.Offer.Server.V1.Sats()
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Data.OpEnergy.Offer.API.V1.OfferStatus
@@ -57,6 +55,9 @@ import qualified Data.OpEnergy.Offer.API.V1.OfferInfo as API
 import qualified Data.OpEnergy.Offer.API.V1.ContractInfo as CAPI
 import qualified Data.OpEnergy.Offer.API.V1.Constants as C
 import           Data.Text.Show(tshow)
+
+-- the PersistField instances of Sats, which the models below need
+import           OpEnergy.Offer.Server.V1.Sats()
 
 -- PersistField instances for OfferStatus -- placed here (service layer)
 -- per the API-vs-Model separation convention, not in the API module.

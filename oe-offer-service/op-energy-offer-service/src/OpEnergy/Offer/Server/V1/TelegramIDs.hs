@@ -4,26 +4,29 @@
  - declared in the offer API package. Their PersistField/PersistFieldSql
  - instances are placed here (service layer) per the API-vs-Model
  - separation convention, not in the API modules, and in a module of their
- - own so that every model, which names one, takes them from one place.
+ - own so that every model, which names a telegram chat or account, takes
+ - them from one place.
  -}
-{-# LANGUAGE FlexibleInstances          #-}
 {-# LANGUAGE OverloadedStrings          #-}
 module OpEnergy.Offer.Server.V1.TelegramIDs
-  (
-  )where
+  where
 
 import           Database.Persist(PersistField(..), PersistValue(PersistInt64))
 import           Database.Persist.Sql(PersistFieldSql(..), SqlType(..))
 
-import           Data.OpEnergy.Offer.API.V1.TelegramChatID(TelegramChatID(..))
+import           Data.OpEnergy.Offer.API.V1.TelegramChatID
+                 ( TelegramChatID(..)
+                 )
 import           Data.OpEnergy.Offer.API.V1.TelegramUpdateID
                  ( TelegramUpdateID(..)
                  )
-import           Data.OpEnergy.Offer.API.V1.TelegramUserID(TelegramUserID(..))
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID
+                 ( TelegramUserID(..)
+                 )
 
--- | each held as the Int64 telegram speaks, which is the same int8 column
--- the bare Int64 field it replaces was given: these wrappers are for the
--- type checker and change nothing about what is stored.
+-- | each stored in the int8 column the bare 'Int64' field it replaces was
+-- given, holding the number telegram speaks in, so no migration follows
+-- from the change of type.
 instance PersistField TelegramChatID where
   toPersistValue (TelegramChatID i) = toPersistValue i
   fromPersistValue (PersistInt64 v) = Right $! TelegramChatID v

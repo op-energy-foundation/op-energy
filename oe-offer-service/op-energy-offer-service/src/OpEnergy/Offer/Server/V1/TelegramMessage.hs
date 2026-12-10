@@ -47,19 +47,25 @@ import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Servant.API (toQueryParam)
 
-import           Data.OpEnergy.Offer.API.V1.TelegramUserID(TelegramUserID)
-import           Data.OpEnergy.Offer.API.V1.TelegramChatID(TelegramChatID)
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID
+                 ( TelegramUserID
+                 )
+import           Data.OpEnergy.Offer.API.V1.TelegramChatID
+                 ( TelegramChatID
+                 )
 import           Data.OpEnergy.Offer.API.V1.TelegramUpdateID
                  ( TelegramUpdateID
                  )
--- the PersistField instances of TelegramUserID, which the model needs
-import           OpEnergy.Offer.Server.V1.TelegramIDs()
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID(..)
                  )
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageInfo
                  ( TelegramMessageInfo(..)
                  )
+
+-- the PersistField instances of the telegram id wrappers, which the
+-- models below need
+import           OpEnergy.Offer.Server.V1.TelegramIDs()
 
 share [mkPersist sqlSettings, mkMigrate "migrateTelegramMessage"] [persistLowerCase|
 -- | one message of the telegram group, as it was when it was read

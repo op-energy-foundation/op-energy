@@ -70,10 +70,11 @@ data State = State
   -- calls the wallet
   , internalServiceSecretHash :: ByteString
   -- ^ SHA256 of 'configInternalServiceSharedSecret', taken once here
-  -- rather than on every internal call: the comparison, which guards the
-  -- service to service endpoints, is of two hashes, so that it takes the
-  -- same time whatever the caller sent, and the expected side of it does
-  -- not change while the service runs
+  -- rather than on every internal call: the configured secret does not
+  -- change while the service runs. The comparison, which guards the
+  -- service-to-service endpoints, is of two hashes rather than of the
+  -- secrets themselves, so what the time it takes can tell a caller is a
+  -- prefix of a hash rather than a prefix of the secret
   , callStack :: Text
   -- ^ dot separated labels
   }
