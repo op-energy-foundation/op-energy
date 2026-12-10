@@ -193,7 +193,7 @@ rollbackSettlement contractId feeSats now =
     , ContractActualMtpEpoch =. Nothing
     , ContractSettledAt =. Nothing
     ]
-  when (updated == 1) $ removeCollectedFeeTx feeSats now
+  when (updated == 1) $ removeCollectedFeeTx (Sats feeSats) now
   return $! updated == 1
 
 -- | settles the given contract:
@@ -229,7 +229,10 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
     let name = "V2.Settlement.settleContract"
     in profile name $ runExceptPrefixT name $ do
   State{ config = Config{ configPlatformFeeSats = platformFeeSats } } <- lift ask
-  let potSats = contractMakerStakeSats + contractTakerStakeSats
+  -- summed as Sats, which is what the two stakes are held as, and taken
+  -- back out for the fee arithmetic below: the platform fee comes from
+  -- config, which carries it as a bare Word64
+  let potSats = unSats (contractMakerStakeSats + contractTakerStakeSats)
   when (potSats <= platformFeeSats) $
     throwE $ potDoesNotCoverFee potSats platformFeeSats
   let winnerSide = if actualMtpEpoch < contractMtpCutoffEpoch
@@ -258,7 +261,7 @@ settleContract actualMtpEpoch (Entity contractId contract@Contract{..}) =
         , ContractActualMtpEpoch =. Just actualMtpEpoch
         , ContractSettledAt =. Just now
         ]
-      when (updated == 1) $ addCollectedFeeTx platformFeeSats now
+      when (updated == 1) $ addCollectedFeeTx (Sats platformFeeSats) now
       return $! updated == 1
     if not settled
       then return (False, False)

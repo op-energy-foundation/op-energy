@@ -103,8 +103,11 @@ post token PostOfferRequest{..} =
           , offerMtpCutoffEpoch = mtpCutoffEpoch
           , offerSide = side
           , offerValidTillBlock = validTillBlock
-          , offerMakerStakeSats = makerStakeSats
-          , offerTakerStakeSats = takerStakeSatsV
+          -- the request carries the stakes as bare numbers, the model
+          -- holds them as Sats: wrapped here, which is the glue between
+          -- the API type and the model
+          , offerMakerStakeSats = Sats makerStakeSats
+          , offerTakerStakeSats = Sats takerStakeSatsV
           , offerBlockRate = blockRate
           , offerTotalContracts = verifyNatural (fromIntegral totalContracts)
           , offerMatchedCount = verifyNatural 0

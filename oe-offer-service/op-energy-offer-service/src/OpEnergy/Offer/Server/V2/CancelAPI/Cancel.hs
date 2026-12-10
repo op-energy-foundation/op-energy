@@ -23,7 +23,6 @@ import           Control.Monad.Logger(logError)
 import           Data.Text(Text)
 import qualified Data.Text as Text
 import           Data.Time.Clock(UTCTime)
-import           Data.Word(Word64)
 
 import           Database.Persist.Postgresql
 
@@ -95,7 +94,7 @@ cancel idText token =
 
     -- refund unfilled stake
     ecredited <- lift
-      $ AccountClient.creditBalance personUUIDV (Sats refundAmount) Refund
+      $ AccountClient.creditBalance personUUIDV refundAmount Refund
           (Just (offerReference key))
 
     -- the offer is closed whether or not its refund went through, so its new
@@ -111,11 +110,11 @@ cancel idText token =
       Left err -> do
         lift $ runLogging $ $(logError)
           ( "cancel: offer " <> tshow (fromSqlKey key)
-          <> " closed but stake refund of " <> tshow refundAmount
+          <> " closed but stake refund of " <> tshow (unSats refundAmount)
           <> " sats failed, needs manual reconciliation: " <> describeError err
           )
         throwE $ invalidRequest
-          ( "offer cancelled but refund of " <> tshow refundAmount
+          ( "offer cancelled but refund of " <> tshow (unSats refundAmount)
           <> " sats failed — contact support"
           )
 
@@ -125,7 +124,7 @@ cancel idText token =
   -- across one would stop every other change here for as long as that
   -- call takes -- a whole HTTP timeout, where the account service is
   -- unreachable
-  lift $ notifyCancelled personUUIDV key unfilled (Sats refundAmount) ecredited
+  lift $ notifyCancelled personUUIDV key unfilled refundAmount ecredited
   return $! offerInfo
 
 -- | closes the given account's open offer: fully when nothing is matched
@@ -141,7 +140,7 @@ closeForCancel
   => OfferId
   -> AccountAPI.UUID AccountAPI.Person
   -> UTCTime
-  -> ExceptT CallstackError (AppT m) (Offer, Int, Word64)
+  -> ExceptT CallstackError (AppT m) (Offer, Int, Sats)
 closeForCancel key personUUIDV now = do
   eclosed <- ExceptT $ withDBTransaction "closeForCancel"
     $ closeForCancelTx key personUUIDV now
@@ -160,7 +159,7 @@ closeForCancelTx
   => OfferId
   -> AccountAPI.UUID AccountAPI.Person
   -> UTCTime
-  -> SqlPersistT m (Either CallstackError (Offer, Int, Word64))
+  -> SqlPersistT m (Either CallstackError (Offer, Int, Sats))
 closeForCancelTx key personUUIDV now = runExceptT $ do
   offerVal <- exceptTMaybeT offerNotFound $! getOfferForUpdate key
   when (offerPersonUUID offerVal /= personUUIDV) $ throwE notOfferOwner

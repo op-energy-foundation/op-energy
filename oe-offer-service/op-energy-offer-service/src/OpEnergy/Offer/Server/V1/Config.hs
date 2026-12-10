@@ -5,13 +5,15 @@ import           Data.Char (isDigit)
 import           Data.Text (Text)
 import qualified Data.Text as Text
 import           Data.Maybe
-import           Data.Int (Int64)
 import           Data.Word (Word64)
 import           Control.Monad (when)
 import qualified Data.List as List
 import qualified Data.ByteString.Char8 as BS
 import qualified System.Environment as E
 import           Data.OpEnergy.API.V1.Positive
+import           Data.OpEnergy.Offer.API.V1.TelegramChatID
+                 ( TelegramChatID
+                 )
 import qualified Data.OpEnergy.Offer.API.V1.Constants as C
 import           Control.Monad.Catch
 import           Control.Monad.Logger(LogLevel(..))
@@ -109,7 +111,7 @@ data Config = Config
     -- follows any group. A deployment without a telegram group is a
     -- deployment, which has no token to give, so this is left out of the
     -- defaults rather than failing the service
-  , configTelegramChatId :: Maybe Int64
+  , configTelegramChatId :: Maybe TelegramChatID
     -- ^ the group the bot follows. Negative, as telegram's group ids are.
     -- Nothing switches the mirror off, as a missing token does
   , configTelegramPollTimeoutSecs :: Positive Int

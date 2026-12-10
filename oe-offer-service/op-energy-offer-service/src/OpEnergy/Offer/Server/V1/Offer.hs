@@ -2,7 +2,9 @@
  -
  - PersistField/PersistFieldSql instances for OfferStatus, OfferSide and
  - ContractStatus are placed here (service layer) per the API-vs-Model
- - separation convention, not in the API modules.
+ - separation convention, not in the API modules. The ones for 'Sats' come
+ - from 'OpEnergy.Offer.Server.V1.Sats', as more than one model holds an
+ - amount.
  -}
 {-# LANGUAGE DeriveGeneric              #-}
 {-# LANGUAGE FlexibleContexts           #-}
@@ -36,6 +38,9 @@ import           Database.Persist.Sql
 
 import           Data.OpEnergy.API.V1.Natural(Natural, fromNatural)
 import           Data.OpEnergy.API.V1.Block(BlockHeight)
+import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
+-- the PersistField instances of Sats, which the models below need
+import           OpEnergy.Offer.Server.V1.Sats()
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Data.OpEnergy.Offer.API.V1.OfferStatus
@@ -105,8 +110,8 @@ Offer
   mtpCutoffEpoch Word64
   side OfferSide
   validTillBlock (Natural Int)
-  makerStakeSats Word64
-  takerStakeSats Word64
+  makerStakeSats Sats
+  takerStakeSats Sats
   blockRate Double
   totalContracts (Natural Int)
   matchedCount (Natural Int)
@@ -125,10 +130,10 @@ Contract
   makerSide OfferSide
   makerUUID (AccountAPI.UUID AccountAPI.Person)
   makerDisplayName AccountAPI.DisplayName
-  makerStakeSats Word64
+  makerStakeSats Sats
   takerUUID (AccountAPI.UUID AccountAPI.Person)
   takerDisplayName AccountAPI.DisplayName
-  takerStakeSats Word64
+  takerStakeSats Sats
   blockRate Double
   status ContractStatus
   actualMtpEpoch Word64 Maybe
@@ -149,8 +154,8 @@ offerInfoFrom idText Offer{..} = API.OfferInfo
   , API.mtpCutoffEpoch = offerMtpCutoffEpoch
   , API.side = offerSide
   , API.validTillBlock = offerValidTillBlock
-  , API.makerStakeSats = offerMakerStakeSats
-  , API.takerStakeSats = offerTakerStakeSats
+  , API.makerStakeSats = unSats offerMakerStakeSats
+  , API.takerStakeSats = unSats offerTakerStakeSats
   , API.blockRate = offerBlockRate
   , API.totalContracts = fromIntegral (fromNatural offerTotalContracts)
   , API.matchedCount = fromIntegral (fromNatural offerMatchedCount)
@@ -248,9 +253,9 @@ contractInfoFromEntity mYourRole mTip (Entity key Contract{..}) =
     , CAPI.mtpCutoffEpoch = contractMtpCutoffEpoch
     , CAPI.makerSide = contractMakerSide
     , CAPI.makerDisplayName = contractMakerDisplayName
-    , CAPI.makerStakeSats = contractMakerStakeSats
+    , CAPI.makerStakeSats = unSats contractMakerStakeSats
     , CAPI.takerDisplayName = contractTakerDisplayName
-    , CAPI.takerStakeSats = contractTakerStakeSats
+    , CAPI.takerStakeSats = unSats contractTakerStakeSats
     , CAPI.blockRate = contractBlockRate
     , CAPI.status = contractStatus
     , CAPI.confirmations = confs

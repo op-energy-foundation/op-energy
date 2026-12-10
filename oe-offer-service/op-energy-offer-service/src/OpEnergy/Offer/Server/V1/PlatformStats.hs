@@ -21,7 +21,6 @@
 module OpEnergy.Offer.Server.V1.PlatformStats
   where
 
-import           Data.Word(Word64)
 import           Data.Time.Clock(UTCTime)
 import           Control.Monad(forM_)
 import           Control.Monad.IO.Class(MonadIO)
@@ -31,11 +30,15 @@ import           Database.Persist
 import           Database.Persist.TH
 import           Database.Persist.Sql(SqlBackend)
 
+import           Data.OpEnergy.Account.API.V1.Sats(Sats)
+-- the PersistField instances of Sats, which the model below needs
+import           OpEnergy.Offer.Server.V1.Sats()
+
 share [mkPersist sqlSettings, mkMigrate "migratePlatformStats"] [persistLowerCase|
 
 -- | this table contains only one record with the platform-wide totals
 PlatformStats
-  totalFeesCollectedSats Word64
+  totalFeesCollectedSats Sats
   lastUpdated UTCTime
   deriving Eq Show
 
@@ -48,7 +51,7 @@ PlatformStats
 -- in the single scheduler thread, is the only writer of this table.
 addCollectedFeeTx
   :: MonadIO m
-  => Word64
+  => Sats
   -> UTCTime
   -> ReaderT SqlBackend m ()
 addCollectedFeeTx feeSats now = do
@@ -70,7 +73,7 @@ addCollectedFeeTx feeSats now = do
 -- been added by 'addCollectedFeeTx' before.
 removeCollectedFeeTx
   :: MonadIO m
-  => Word64
+  => Sats
   -> UTCTime
   -> ReaderT SqlBackend m ()
 removeCollectedFeeTx feeSats now = do

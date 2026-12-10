@@ -109,16 +109,17 @@ refundAndCloseOffer offerId newStatus now =
       let unfilled = fromNatural (offerTotalContracts offerVal - offerMatchedCount offerVal)
           refundAmount = offerMakerStakeSats offerVal * fromIntegral unfilled
       ecredited <- lift $ AccountClient.creditBalance (offerPersonUUID offerVal)
-        (Sats refundAmount) Refund (Just (offerReference offerId))
+        refundAmount Refund (Just (offerReference offerId))
       case ecredited of
         Right _ -> return ()
         Left err -> lift $ runLogging $ $(logError)
           ( "refundAndCloseOffer: offer " <> tshow (fromSqlKey offerId)
-          <> " closed (" <> tshow newStatus <> ") but its stake of " <> tshow refundAmount
+          <> " closed (" <> tshow newStatus <> ") but its stake of "
+          <> tshow (unSats refundAmount)
           <> " sats was NOT refunded -- "
           <> "creditBalance failed, needs manual reconciliation: " <> describeError err
           )
       -- the refund is returned beside the offer, as the caller tells the
       -- account how much came back and working the figure out a second
       -- time would let the message drift from the money
-      return $! Just (offerVal, Sats refundAmount, ecredited)
+      return $! Just (offerVal, refundAmount, ecredited)

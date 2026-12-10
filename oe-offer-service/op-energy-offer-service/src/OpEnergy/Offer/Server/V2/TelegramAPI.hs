@@ -7,7 +7,6 @@ module OpEnergy.Offer.Server.V2.TelegramAPI
   ( handlers
   ) where
 
-import           Data.Int (Int64)
 import           Servant
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
@@ -18,6 +17,9 @@ import           Data.OpEnergy.Offer.API.V1.TelegramFeed
                  )
 import           Data.OpEnergy.Offer.API.V1.TelegramLinkStart
                  ( TelegramLinkStart
+                 )
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID
+                 ( TelegramUserID
                  )
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID
@@ -51,5 +53,5 @@ handlers
        )
 
   :<|> ( BanSender.banSenderHandler
-         :: Int64 -> AccountAPI.AccountToken -> AppM NoContent
+         :: TelegramUserID -> AccountAPI.AccountToken -> AppM NoContent
        )

@@ -81,6 +81,15 @@ import           OpEnergy.Offer.Server.V1.WebSocketService
                  , withTelegramChatOrderE
                  )
 import           Data.OpEnergy.Offer.API.V1.LiveMessage (LiveMessage(..))
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID
+                 ( TelegramUserID(..)
+                 )
+import           Data.OpEnergy.Offer.API.V1.TelegramChatID
+                 ( TelegramChatID
+                 )
+import           Data.OpEnergy.Offer.API.V1.TelegramUpdateID
+                 ( nextTelegramUpdateID
+                 )
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID(..)
                  )
@@ -222,7 +231,7 @@ data MirroredMessage = MirroredMessage
 runTelegramMirror
   :: MonadIO m
   => TelegramBotToken
-  -> Int64
+  -> TelegramChatID
   -> AppT m ()
 runTelegramMirror token chatId' = do
   state <- ask
@@ -277,7 +286,7 @@ pollOnce
      , MonadMonitor m
      )
   => TelegramBotToken
-  -> Int64
+  -> TelegramChatID
   -> AppT m (Either CallstackError Int)
 pollOnce token chatId' =
     let name = "V1.TelegramMirror.pollOnce"
@@ -292,7 +301,7 @@ pollOnce token chatId' =
     $ withDBTransaction "V1.TelegramMirror.pollOnce.offset"
     $ getPollOffsetTx chatId'
   let request = defaultGetUpdatesRequest
-        { getUpdatesOffset = fmap (+ 1) mlastUpdateId
+        { getUpdatesOffset = fmap nextTelegramUpdateID mlastUpdateId
         , getUpdatesTimeout = fromPositive timeoutSecs
         }
   updates <- ExceptT $ fmap (>>= resultOf) $ liftIO
@@ -408,7 +417,7 @@ pollOnce token chatId' =
 -- one to one conversation with the bot, and a message with no text at all,
 -- which is a photo or a sticker and which this feed has nothing to show
 -- for.
-mirroredOf :: Int64 -> UTCTime -> Update -> Maybe MirroredMessage
+mirroredOf :: TelegramChatID -> UTCTime -> Update -> Maybe MirroredMessage
 mirroredOf chatId' now update = case (updateMessage update, updateEditedMessage update) of
   (Just message, _) -> fmap (\row -> MirroredMessage row False) (rowOf message)
   (_, Just edited) -> fmap (\row -> MirroredMessage row True) (rowOf edited)
@@ -422,7 +431,8 @@ mirroredOf chatId' now update = case (updateMessage update, updateEditedMessage 
         { telegramGroupMessageChatId = chatId (messageChat message)
         , telegramGroupMessageMessageId = messageId message
         , telegramGroupMessageUpdateId = updateId update
-        , telegramGroupMessageSenderId = fmap userId (messageFrom message)
+        , telegramGroupMessageSenderId =
+            fmap (TelegramUserID . userId) (messageFrom message)
         , telegramGroupMessageSenderUsername =
             messageFrom message >>= userUsername
         , telegramGroupMessageSenderDisplayName = clampName
@@ -456,7 +466,7 @@ mirroredOf chatId' now update = case (updateMessage update, updateEditedMessage 
 reconcileDeletions
   :: State
   -> TelegramBotToken
-  -> Int64
+  -> TelegramChatID
   -> IO ()
 reconcileDeletions state token chatId' = do
   let State{ telegramManager = manager
@@ -563,7 +573,7 @@ reconcileDeletions state token chatId' = do
 checkStillInGroup
   :: State
   -> TelegramBotToken
-  -> Int64
+  -> TelegramChatID
   -> IO ()
 checkStillInGroup state token chatId' = do
   let State{ telegramManager = manager
@@ -579,7 +589,7 @@ checkStillInGroup state token chatId' = do
     Just botUserId -> do
       eresponse <- withTelegram manager apiURL
         $ getChatMember (BotPath (unTelegramBotToken token))
-            (ChatMemberRequest chatId' botUserId)
+            (ChatMemberRequest chatId' (TelegramUserID botUserId))
       case eresponse >>= resultOf of
         Left err -> runAppT state $ runLogging $ $(logWarn)
           ( "checkStillInGroup: telegram will not say what this bot is in"
@@ -620,7 +630,7 @@ checkStillInGroup state token chatId' = do
 -- pressing Start sends that code as "/start <code>" from the telegram
 -- account, which pressed it. So the two accounts are proved to be the same
 -- person by the pressing, and no name has to be typed or trusted.
-connectAttemptOf :: Update -> Maybe (Int64, Int64, Text)
+connectAttemptOf :: Update -> Maybe (TelegramChatID, TelegramUserID, Text)
 connectAttemptOf update = do
   message <- updateMessage update
   guard (isPrivateMessage message)
@@ -629,7 +639,11 @@ connectAttemptOf update = do
   code <- Text.stripPrefix "/start " (Text.strip body)
   let trimmed = Text.strip code
   guard (not (Text.null trimmed))
-  return (chatId (messageChat message), userId sender, trimmed)
+  return
+    ( chatId (messageChat message)
+    , TelegramUserID (userId sender)
+    , trimmed
+    )
 
 -- | telegram's seconds since the epoch, as a time this service can store
 telegramTime :: Int64 -> UTCTime

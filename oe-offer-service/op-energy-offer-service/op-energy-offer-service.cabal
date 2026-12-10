@@ -27,6 +27,8 @@ library
                    , OpEnergy.Offer.Server.V1.Config
                    , OpEnergy.Offer.Server.V1.Class
                    , OpEnergy.Offer.Server.V1.Metrics
+                   , OpEnergy.Offer.Server.V1.Sats
+                   , OpEnergy.Offer.Server.V1.TelegramIDs
                    , OpEnergy.Offer.Server.V1.Offer
                    , OpEnergy.Offer.Server.V1.DB
                    , OpEnergy.Offer.Server.V1.DB.Migrations

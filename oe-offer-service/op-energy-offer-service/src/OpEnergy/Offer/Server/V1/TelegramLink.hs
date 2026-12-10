@@ -36,7 +36,6 @@ module OpEnergy.Offer.Server.V1.TelegramLink
 
 import           Control.Monad.IO.Class (MonadIO)
 import           Control.Monad.Trans.Reader (ReaderT)
-import           Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import           Data.Text (Text)
 import           Data.Time.Clock (UTCTime)
@@ -49,11 +48,14 @@ import           Database.Persist.TH
 
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID(TelegramUserID)
+-- the PersistField instances of TelegramUserID, which the model needs
+import           OpEnergy.Offer.Server.V1.TelegramIDs()
 
 share [mkPersist sqlSettings, mkMigrate "migrateTelegramLink"] [persistLowerCase|
 -- | one telegram account, which belongs to one op energy account
 TelegramLink
-  telegramUserId Int64
+  telegramUserId TelegramUserID
   personUUID (AccountAPI.UUID AccountAPI.Person) -- the op energy account, as the cross service UUID rather than a local key: this service has no accounts table of its own
   opEnergyDisplayName AccountAPI.DisplayName -- their op energy name as it was when they connected. Not refreshed: this service is never told about a rename, so an account, which renames itself, keeps the old name in the chat until it disconnects and connects again
   linkedAt UTCTime
@@ -80,11 +82,11 @@ TelegramLinkCode
 --
 -- Example:
 --
--- > names <- opEnergyNamesTx [ 775566, 775567 ]
+-- > names <- opEnergyNamesTx [ TelegramUserID 775566, TelegramUserID 775567 ]
 opEnergyNamesTx
   :: MonadIO m
-  => [Int64]
-  -> ReaderT SqlBackend m (Map.Map Int64 AccountAPI.DisplayName)
+  => [TelegramUserID]
+  -> ReaderT SqlBackend m (Map.Map TelegramUserID AccountAPI.DisplayName)
 opEnergyNamesTx [] = return Map.empty
 opEnergyNamesTx telegramUserIds = do
   links <- selectList [ TelegramLinkTelegramUserId <-. telegramUserIds ] []
@@ -150,7 +152,7 @@ putLinkCodeTx code' personUUID' displayName expiresAt' = do
 redeemLinkCodeTx
   :: MonadIO m
   => Text
-  -> Int64
+  -> TelegramUserID
   -> UTCTime
   -> ReaderT SqlBackend m Bool
 redeemLinkCodeTx code' telegramUserId' now = do

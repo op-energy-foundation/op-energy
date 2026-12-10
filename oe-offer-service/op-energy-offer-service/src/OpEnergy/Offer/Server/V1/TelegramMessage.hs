@@ -47,6 +47,13 @@ import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Servant.API (toQueryParam)
 
+import           Data.OpEnergy.Offer.API.V1.TelegramUserID(TelegramUserID)
+import           Data.OpEnergy.Offer.API.V1.TelegramChatID(TelegramChatID)
+import           Data.OpEnergy.Offer.API.V1.TelegramUpdateID
+                 ( TelegramUpdateID
+                 )
+-- the PersistField instances of TelegramUserID, which the model needs
+import           OpEnergy.Offer.Server.V1.TelegramIDs()
 import           Data.OpEnergy.Offer.API.V1.TelegramMessageID
                  ( TelegramMessageID(..)
                  )
@@ -57,10 +64,10 @@ import           Data.OpEnergy.Offer.API.V1.TelegramMessageInfo
 share [mkPersist sqlSettings, mkMigrate "migrateTelegramMessage"] [persistLowerCase|
 -- | one message of the telegram group, as it was when it was read
 TelegramGroupMessage
-  chatId Int64 -- the group this was said in. Telegram's group ids are negative
+  chatId TelegramChatID -- the group this was said in. Telegram's group ids are negative
   messageId Int64 -- telegram's own id for it, unique within the group. The natural key here: an edit of a message arrives as a fresh update carrying the same message id, so a redelivery is matched on this rather than on updateId
-  updateId Int64 -- the update this row was first written from, so a row can be traced back to a poll. Not unique: an edit brings a new one
-  senderId Int64 Maybe -- telegram's id for whoever said it, which is what banning them takes. Absent when an anonymous administrator said it, as such a message carries the group instead of a sender, and there is then nobody to ban
+  updateId TelegramUpdateID -- the update this row was first written from, so a row can be traced back to a poll. Not unique: an edit brings a new one
+  senderId TelegramUserID Maybe -- telegram's id for whoever said it, which is what banning them takes. Absent when an anonymous administrator said it, as such a message carries the group instead of a sender, and there is then nobody to ban
   senderUsername Text Maybe -- their @name. Optional in telegram and absent for most accounts, so it is never what a sender is shown as or matched by
   senderDisplayName Text -- what the sender is shown as: their first name, which telegram always has, or the group's title for an anonymous administrator
   body Text -- what they said. A message without text -- a photo, a sticker -- is not stored at all
@@ -74,8 +81,8 @@ TelegramGroupMessage
 
 -- | how far one group has been read. One row per group
 TelegramPollState
-  chatId Int64
-  lastUpdateId Int64 -- the next poll asks telegram for this plus one, which is also what confirms to telegram that everything up to it arrived. Advanced in the same transaction as the rows it covers
+  chatId TelegramChatID
+  lastUpdateId TelegramUpdateID -- the next poll asks telegram for this plus one, which is also what confirms to telegram that everything up to it arrived. Advanced in the same transaction as the rows it covers
   lastPolledAt UTCTime -- when telegram last answered, whether or not it had anything to say, so how long ago this was tells a mirror, which has stopped, from a group, which is quiet
   UniqueTelegramPollState chatId
   deriving Eq Show Generic
@@ -144,7 +151,7 @@ insertTelegramMessageTx message = do
 -- nothing, must not be announced to anybody.
 updateTelegramMessageBodyTx
   :: MonadIO m
-  => Int64
+  => TelegramChatID
   -> Int64
   -> Text
   -> UTCTime
@@ -173,7 +180,7 @@ updateTelegramMessageBodyTx chatId' messageId' body' editedAt' = do
 -- > toReconcile <- messagesToReconcileTx chatId 50
 messagesToReconcileTx
   :: MonadIO m
-  => Int64
+  => TelegramChatID
   -> Int
   -> ReaderT SqlBackend m [TelegramGroupMessage]
 messagesToReconcileTx chatId' howMany =
@@ -197,7 +204,7 @@ messagesToReconcileTx chatId' howMany =
 -- announced a second time.
 markTelegramMessageGoneTx
   :: MonadIO m
-  => Int64
+  => TelegramChatID
   -> Int64
   -> UTCTime
   -> ReaderT SqlBackend m Int64
@@ -221,7 +228,7 @@ markTelegramMessageGoneTx chatId' messageId' now =
 -- over that and announce the removal a second time.
 markTelegramMessageDeletedTx
   :: MonadIO m
-  => Int64
+  => TelegramChatID
   -> Int64
   -> AccountAPI.UUID AccountAPI.Person
   -> UTCTime
@@ -242,8 +249,8 @@ markTelegramMessageDeletedTx chatId' messageId' moderatorUUID now =
 -- and every later one has.
 advancePollStateTx
   :: MonadIO m
-  => Int64
-  -> Int64
+  => TelegramChatID
+  -> TelegramUpdateID
   -> UTCTime
   -> ReaderT SqlBackend m ()
 advancePollStateTx chatId' lastUpdateId' now =
@@ -264,7 +271,7 @@ advancePollStateTx chatId' lastUpdateId' now =
 -- to be distinguishable from.
 touchPollStateTx
   :: MonadIO m
-  => Int64
+  => TelegramChatID
   -> UTCTime
   -> ReaderT SqlBackend m ()
 touchPollStateTx chatId' now =
@@ -276,8 +283,8 @@ touchPollStateTx chatId' now =
 -- been read, which asks telegram for whatever it still holds.
 getPollOffsetTx
   :: MonadIO m
-  => Int64
-  -> ReaderT SqlBackend m (Maybe Int64)
+  => TelegramChatID
+  -> ReaderT SqlBackend m (Maybe TelegramUpdateID)
 getPollOffsetTx chatId' = do
   mstate <- getBy (UniqueTelegramPollState chatId')
   return $! fmap (telegramPollStateLastUpdateId . entityVal) mstate
