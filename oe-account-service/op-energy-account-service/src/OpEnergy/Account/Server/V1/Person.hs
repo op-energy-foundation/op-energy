@@ -76,6 +76,7 @@ Person
   hashedPassword PasswordAPI.HashedPassword Maybe -- bcrypt digest of the password, when the person has set one. Nothing means this person can only log in with their AccountSecret
   encryptedSecret AccountAPI.EncryptedAccountSecret Maybe -- encrypted copy of the secret, so that it can be decrypted and shown back to its owner
   loginsCount Word64 -- this field contains an integer value of how many times person had performed login. Default is 0
+  tokenGeneration Word64 default=0 -- the number every account token of this person carries, and the only thing that decides whether one is still accepted. Raised to revoke every token at once: by a ban, and by a password being set or changed. A login does NOT raise it, so signing in on one device leaves the others signed in. Rows written before this field existed are backfilled from loginsCount, which is what their tokens carry, so no session is ended by the migration
   email AccountAPI.EMailString Maybe -- can be empty (initially)
   displayName AccountAPI.DisplayName
   role PersonRole default='user' -- what this account may do beyond acting for itself. Rows written before roles existed are users, as that is what they were. Assigned by hand in psql: UPDATE person SET role='moderator' WHERE display_name='...'
@@ -83,6 +84,7 @@ Person
   freeSats Sats default=0 -- how much of 'balance' was given rather than paid in. Free sats can be staked, but never withdrawn, so a withdrawal may only spend 'balance' - 'freeSats'. Always <= balance
   giftWonSats Sats default=0 -- how much of 'balance' was won while staking the gift. Real sats, which the gift produced, so they can be withdrawn, but only once the withdrawal limits are cleared: they are the way free sats turn into money. 'freeSats' + 'giftWonSats' is always <= balance
   bannedAt POSIXTime Maybe -- when this account was banned, Nothing while it is not. A ban is permanent: it is cleared by hand in psql or not at all
+  secretLoginDisabledAt POSIXTime Maybe -- when this account's AccountSecret stopped being accepted as a way in, Nothing while it is still accepted. Only an account, which has set a password, may set this, as otherwise it would have no way in at all and these accounts have no recovery. Rows written before this field existed are NULL, ie the secret still admits them, which is what it did
   -- metadata
   creationTime POSIXTime
   lastSeenTime POSIXTime -- timestamp of the last seen time. By default the same as creationTime
@@ -169,10 +171,12 @@ modelApiPerson v = Person
   , personHashedPassword = Nothing -- API-level Person does not carry password
   , personEncryptedSecret = Nothing -- API-level Person does not carry recoverable secret
   , personLoginsCount = AccountAPI.loginsCount v
+  , personTokenGeneration = 0 -- nor which of its tokens are still accepted
   , personEmail = AccountAPI.email v
   , personDisplayName = AccountAPI.displayName v
   , personRole = User -- API-level Person does not carry a role
   , personBannedAt = Nothing -- nor whether it is banned
+  , personSecretLoginDisabledAt = Nothing -- nor whether its secret is still accepted
   , personBalance = Sats 0 -- API-level Person does not carry balance
   , personFreeSats = Sats 0 -- nor how much of it was given
   , personGiftWonSats = Sats 0 -- nor how much of it the gift won

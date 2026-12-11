@@ -69,6 +69,7 @@ library
                    , Data.OpEnergy.Account.API.V2.SuggestUsernameResult
                    , Data.OpEnergy.Account.API.V2.RegisterRequest
                    , Data.OpEnergy.Account.API.V2.SetPasswordRequest
+                   , Data.OpEnergy.Account.API.V2.SetPasswordResult
                    , Data.OpEnergy.Account.API.V2.PasswordLoginRequest
                    , Data.OpEnergy.Account.API.V2.AccountSecretResult
                    , Data.OpEnergy.Account.API.V2.SecretAPI

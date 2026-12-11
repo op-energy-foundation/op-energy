@@ -15,14 +15,10 @@ import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (throwE)
 import qualified Data.Text.Encoding as Text
-import qualified Data.ByteString.Lazy as LBS
 import           Database.Persist.Postgresql
 import qualified Crypto.BCrypt as BCrypt
-import qualified Data.Aeson as Aeson
-import qualified Web.ClientSession as ClientSession
 import qualified Prometheus as P
 
-import qualified Data.OpEnergy.Account.API.V1.Account as API
 import           Data.OpEnergy.Account.API.V1.Password
                  ( Password(..), HashedPassword(..)
                  )
@@ -33,12 +29,11 @@ import           Data.OpEnergy.Account.API.V2.LoginResult
                  ( LoginResult(..)
                  )
 
-import           OpEnergy.Account.Server.V1.Config
 import           OpEnergy.Account.Server.V1.Class
                  ( AppM, State(..), runLogging, profile)
 import           OpEnergy.Account.Server.V1.Metrics(MetricsState(..))
 import           OpEnergy.Account.Server.V1.AccountService
-                 ( mgetPersonByDisplayName)
+                 ( mgetPersonByDisplayName, encryptAccountToken)
 import           OpEnergy.Account.Server.V1.Person
 
 import           OpEnergy.Error
@@ -66,12 +61,8 @@ loginByPassword
 loginByPassword (PasswordLoginRequest dn pw) =
     let name = "V2.loginByPassword"
     in profile name $ runExceptPrefixT name $ do
-  State{ config = Config { configAccountTokenEncryptionPrivateKey =
-                           configAccountTokenEncryptionPrivateKey
-                         }
-       , accountDBPool = pool
-       , metrics = MetricsState { accountTokenEncrypt = accountTokenEncrypt
-                                , accountUpdateLoginsCount = accountUpdateLoginsCount
+  State{ accountDBPool = pool
+       , metrics = MetricsState { accountUpdateLoginsCount = accountUpdateLoginsCount
                                 }
        } <- lift ask
   -- use invalidCredentials for both unknown user and wrong password
@@ -86,36 +77,40 @@ loginByPassword (PasswordLoginRequest dn pw) =
   -- checked after the password, so a wrong password tells a stranger
   -- nothing about whether the account exists or was banned
   when (isJust (personBannedAt person)) $ throwE accountBanned
-  -- raised by the statement, which reads it back, and not by writing a
-  -- number worked out beforehand: a ban raises the same counter to revoke
-  -- the tokens an account holds ('V2.AdminAPI.BanUser'), and a write of
-  -- "the value I read plus one" lands on top of it and puts the counter
-  -- back where the ban moved it from -- so a token issued here would
-  -- match again if the ban were ever lifted
-  -- raised only while the account is still unbanned, and read back in
-  -- the same transaction. The check above happens a moment before this,
-  -- and a ban raises the same counter to revoke the tokens an account
-  -- holds: without the condition, a ban committing in between would be
-  -- followed by this increment and the token would carry the count the
-  -- row then holds, so it would match again if the ban were ever lifted
-  -- by hand. Either this wins and the ban's own increment leaves the
-  -- token dead, or the ban wins and nothing is issued
-  mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
+  -- the logins count is raised as a statistic only: what the token carries
+  -- is the generation, which signing in does not touch, so this leaves the
+  -- account's other devices signed in.
+  --
+  -- Still conditional on the account being unbanned, and that condition is
+  -- what makes the generation read below trustworthy: the statement takes
+  -- the row's lock, so no ban can commit between it and the read. A ban
+  -- raises the generation to revoke the tokens an account holds
+  -- ('V2.AdminAPI.BanUser') and the checks above happen a moment before
+  -- this. Either the ban is already committed, the condition matches no row
+  -- and nothing is issued, or it commits afterwards and its raise leaves
+  -- the token this issues dead. Without the condition the read would simply
+  -- pick up the generation the ban had just committed, and the token would
+  -- carry a live number
+  mgeneration <- liftIO $! P.observeDuration accountUpdateLoginsCount
     $ flip runSqlPersistMPool pool $ do
       raised <- updateWhereCount
         [ PersonId ==. personKey
         , PersonBannedAt ==. Nothing
+        -- the password this verified, and not merely some password: the
+        -- check above is slow, so a change can commit while it runs, and
+        -- without this the holder of the old password would be handed a
+        -- token under the generation that change created -- outliving the
+        -- change meant to cut it off
+        , PersonHashedPassword ==. Just (HashedPassword storedHash)
         ]
         [ PersonLoginsCount +=. 1 ]
       if raised /= 1 then return Nothing else do
         mrow <- get personKey
-        return $! fmap personLoginsCount mrow
-  loginsCount <- exceptTMaybeT accountBanned $! return mcounted
-  token <- liftIO $ P.observeDuration accountTokenEncrypt
-    $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey
-    $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)
+        return $! fmap personTokenGeneration mrow
+  generation <- exceptTMaybeT accountBanned $! return mgeneration
+  token <- lift $! encryptAccountToken (personUuid person) generation
   return $! LoginResult
-    (API.verifyAccountToken $! Text.decodeUtf8 token)
+    token
     (apiModelUUIDPerson $ personUuid person)
     (personDisplayName person)
     True -- password login implies a password is set

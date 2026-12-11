@@ -1,10 +1,10 @@
 {-- | V2 ban handler: removes an account from the platform.
  -
  - A ban does two things: it records when it happened, so the account is
- - refused from then on, and it bumps the logins count, which is what the
- - account token carries and is matched on, so every token already handed
- - out stops resolving. There is no session table to clear: the counter is
- - the session.
+ - refused from then on, and it bumps the token generation, which is what
+ - the account token carries and is matched on, so every token already
+ - handed out stops resolving. There is no session table to clear: the
+ - generation is the session.
  -
  - What it does not do is touch the account's offers. That service owns the
  - offers and the money staked in them, nothing here can reach across to
@@ -91,9 +91,11 @@ banUser targetUUID token =
     let now = utcTimeToPOSIXSeconds nowUTC
     update targetKey
       [ PersonBannedAt =. Just now
-      -- the token carries this counter and is matched on it, so raising it
-      -- revokes every token this account already holds
-      , PersonLoginsCount +=. 1
+      -- the token carries this number and is matched on it, so raising it
+      -- revokes every token this account already holds. The logins count is
+      -- left alone: it says how many times the account signed in, which a
+      -- ban does not change
+      , PersonTokenGeneration +=. 1
       , PersonLastUpdated =. now
       ]
     -- in the same transaction as the ban, which is what the log is for: an
