@@ -6,6 +6,7 @@ module OpEnergy.Error
   ( eitherThrowJSON
   , runExceptPrefixT
   , exceptTMaybeT
+  , eitherException
   , CallstackError
   , describeError
 
@@ -45,6 +46,8 @@ import qualified Data.Text as Text
 
 import           Control.Monad.Error.Class(MonadError)
 import           Control.Monad.Trans.Except(ExceptT(..), runExceptT, throwE)
+import           Control.Exception.Safe (SomeException)
+import qualified Control.Exception.Safe as E
 
 import           Servant
                    ( ServerError, err400, err401, err403, err404, err409, err500
@@ -282,6 +285,24 @@ runExceptPrefixT prefix payload = do
     )
     Right
     eret
+
+-- | this functions's goal is to handle possible exception into @Either@ type
+-- in order to wrap side-effectful routine into ExceptT transformer
+-- Example:
+-- @ eitherException $ readFile "/file/not/found" @
+eitherException
+  :: IO r
+  -> IO (Either Text r)
+eitherException next = do
+  !ret <- E.handle
+    (\(e::SomeException)->
+      return (Left (Text.pack (show e)))
+    )
+    (do
+      !ret <- next
+      return (Right ret)
+    )
+  return ret
 
 -- | runs @payload@. If @payload@ throws BadRequest error, will catch it and
 -- will return such error as a value (ie,

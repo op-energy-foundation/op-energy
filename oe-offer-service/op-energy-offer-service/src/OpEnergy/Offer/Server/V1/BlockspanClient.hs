@@ -45,7 +45,11 @@ import           OpEnergy.Offer.Server.V1.Class
 import           OpEnergy.Offer.Server.V1.Config (Config(..))
 import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.WebSocketService (publishLiveEvent)
-import           OpEnergy.Error (CallstackError, blockspanRequestFailed)
+import           OpEnergy.Error
+                 ( CallstackError
+                 , blockspanRequestFailed
+                 , eitherException
+                 )
 
 -- | delay between attempts to (re)connect to the blockspan websocket
 reconnectDelayMicroseconds :: Int
@@ -65,7 +69,7 @@ runBlockspanTipClient = do
   liftIO $ forever $ do
     runAppT state $ runLogging $ $(logInfo)
       ( "runBlockspanTipClient: connecting to " <> tshow burl )
-    eresult <- E.tryAny $ WS.runClient
+    eresult <- eitherException $ WS.runClient
       (baseUrlHost burl)
       (baseUrlPort burl)
       (baseUrlPath burl)
@@ -80,7 +84,7 @@ runBlockspanTipClient = do
       TVar.writeTVar (currentTipMediantime state) Nothing
     runAppT state $ runLogging $ $(logWarn)
       ( "runBlockspanTipClient: connection to " <> tshow burl
-      <> " is closed (" <> either tshow (const "closed by blockspan service") eresult
+      <> " is closed (" <> either id (const "closed by blockspan service") eresult
       <> "), reconnecting in "
       <> tshow (reconnectDelayMicroseconds `div` 1000000) <> " seconds"
       )
