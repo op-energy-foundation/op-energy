@@ -9,7 +9,7 @@ module OpEnergy.Account.Server.V2.AccountService.RegenerateSecret
   , regenerateSecret
   ) where
 
-import           Control.Monad (when)
+import           Control.Monad (when, join)
 import           Control.Monad.Trans.Except (throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
@@ -80,17 +80,26 @@ regenerateSecret token =
   let hashedSecret = API.hashSBS configSalt API.unAccountSecret secret
   -- the check above rides in the predicate as well: a disable, which
   -- commits in between, would otherwise be followed by this rotation and
-  -- its caller handed a secret that opens nothing
-  raised <- ExceptT $ withDBTransactionEither "regenerateSecretTx" $ do
+  -- its caller handed a secret that opens nothing. So does the generation
+  -- the caller's token carries, because authentication is a query of its
+  -- own: a session revoked while this was in flight would otherwise rotate
+  -- the secret anyway and be handed the replacement
+  _ <- ExceptT $ fmap join $ withDBTransactionEither "regenerateSecretTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
-    updateWhereCount
+    raised <- updateWhereCount
       [ PersonId ==. personKey
       , PersonSecretLoginDisabledAt ==. Nothing
+      , PersonTokenGeneration ==. personTokenGeneration person
       ]
       [ PersonHashedSecret =. hashedSecret
       , PersonEncryptedSecret =. Just encryptedSecret
       , PersonLastUpdated =. now
       ]
-  when (raised /= 1) $ throwE secretLoginDisabled
+    if raised == 1 then return (Right ()) else do
+      mrow <- get personKey
+      return $! Left $! case mrow of
+        Just row | personTokenGeneration row /= personTokenGeneration person ->
+          accountNotFound
+        _ -> secretLoginDisabled
   return $! AccountSecretResult secret

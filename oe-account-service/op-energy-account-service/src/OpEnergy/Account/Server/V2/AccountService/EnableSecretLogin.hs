@@ -12,7 +12,7 @@ module OpEnergy.Account.Server.V2.AccountService.EnableSecretLogin
   , enableSecretLogin
   ) where
 
-import           Control.Monad (when)
+import           Control.Monad (when, join)
 import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
@@ -93,17 +93,28 @@ enableSecretLogin token =
   -- cannot both find the account disabled and both write a secret: the
   -- second matches no row, and its caller is told the state was already
   -- what it asked for rather than handed a secret the row no longer holds
-  raised <- ExceptT $ withDBTransactionEither "enableSecretLoginTx" $ do
+  -- The generation the caller's token carries is in the predicate for the
+  -- same reason: authentication is a query of its own, so a session, which
+  -- a password change revoked while this was in flight, would otherwise
+  -- make the secret a way in again and be handed it -- re-opening the
+  -- access that change was meant to end
+  _ <- ExceptT $ fmap join $ withDBTransactionEither "enableSecretLoginTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
-    updateWhereCount
+    raised <- updateWhereCount
       [ PersonId ==. personKey
       , PersonSecretLoginDisabledAt !=. Nothing
+      , PersonTokenGeneration ==. personTokenGeneration person
       ]
       [ PersonHashedSecret =. hashedSecret
       , PersonEncryptedSecret =. Just encryptedSecret
       , PersonSecretLoginDisabledAt =. Nothing
       , PersonLastUpdated =. now
       ]
-  when (raised /= 1) $ throwE secretLoginNotDisabled
+    if raised == 1 then return (Right ()) else do
+      mrow <- get personKey
+      return $! Left $! case mrow of
+        Just row | personTokenGeneration row /= personTokenGeneration person ->
+          accountNotFound
+        _ -> secretLoginNotDisabled
   return $! AccountSecretResult secret
