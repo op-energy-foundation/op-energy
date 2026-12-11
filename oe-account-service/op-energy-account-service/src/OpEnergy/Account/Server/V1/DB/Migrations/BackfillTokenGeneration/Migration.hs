@@ -59,7 +59,13 @@ migration
 migration _config = do
   (mcolumnExists :: [Single Bool]) <- rawSql
     ( "SELECT EXISTS (SELECT FROM information_schema.columns"
-   <> " WHERE table_name = 'person' AND column_name = 'token_generation')"
+   <> " WHERE table_name = 'person' AND column_name = 'token_generation'"
+   -- scoped to the schema this service's tables live in, as
+   -- 'migrateAccountDBSchema' scopes its own probe for the person table:
+   -- a column of that name in any other schema the connection can see
+   -- would otherwise answer this question, and the backfill would be
+   -- skipped on the table that needed it
+   <> " AND table_schema = 'public')"
     )
     []
   case mcolumnExists of

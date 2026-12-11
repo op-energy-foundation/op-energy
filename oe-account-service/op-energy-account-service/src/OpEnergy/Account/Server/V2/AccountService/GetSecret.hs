@@ -8,14 +8,14 @@ module OpEnergy.Account.Server.V2.AccountService.GetSecret
   , getSecret
   ) where
 
-import           Control.Monad (when)
-import           Control.Monad.Trans.Except (throwE)
+import           Control.Monad.Trans.Except (ExceptT(..))
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
-import           Data.Maybe (isJust)
 
-import           Database.Persist (Entity(..))
+import           Database.Persist
+                 ( Entity(..), selectFirst, (==.)
+                 )
 
 import qualified Data.OpEnergy.Account.API.V1.Account as API
 import           Data.OpEnergy.Account.API.V2.AccountSecretResult
@@ -24,7 +24,9 @@ import           Data.OpEnergy.Account.API.V2.AccountSecretResult
 
 import           OpEnergy.Account.Server.V1.Config
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, State(..), runLogging, profile
+                 , withDBTransactionEither
+                 )
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByAccountToken)
 import           OpEnergy.Account.Server.V1.Person
@@ -58,12 +60,22 @@ getSecret token =
                              configAccountTokenEncryptionPrivateKey
                          }
        } <- lift ask
-  (Entity _ person) <- exceptTMaybeT accountNotFound
+  (Entity personKey _) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
   -- refused rather than returned: a disabled secret opens nothing, and
   -- handing one back would put a dead credential on screen and invite its
-  -- owner to keep treating it as the way in
-  when (isJust (personSecretLoginDisabledAt person)) $ throwE secretLoginDisabled
+  -- owner to keep treating it as the way in.
+  --
+  -- Asked of the row rather than of the snapshot the lookup returned, and
+  -- in the same query that reads the secret out: a disable committing
+  -- between the two would otherwise be followed by this handing the secret
+  -- back anyway, which is the one thing the endpoint is there not to do
+  mrow <- ExceptT $ withDBTransactionEither "getSecretTx"
+    $ selectFirst
+      [ PersonId ==. personKey
+      , PersonSecretLoginDisabledAt ==. Nothing
+      ] []
+  (Entity _ person) <- exceptTMaybeT secretLoginDisabled $! return mrow
   encryptedSecret <- exceptTMaybeT secretNotRecoverable
     $! return (personEncryptedSecret person)
   secret <- exceptTMaybeT accountNotFound
