@@ -35,6 +35,7 @@ import           System.Timeout (timeout)
 
 import qualified Network.WebSockets as WS
 
+import           Data.OpEnergy.API.V1.Positive (fromPositive)
 import           Data.OpEnergy.Account.API.V1.Sats(Sats(..))
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
@@ -52,6 +53,7 @@ import           OpEnergy.Offer.Server.V1.Class
                  , runAppT
                  , runLogging
                  )
+import           OpEnergy.Offer.Server.V1.Config (Config(..))
 import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent(..))
 import qualified OpEnergy.Offer.Server.V1.AccountClient as AccountClient
 import           OpEnergy.Error (describeError)
@@ -65,11 +67,6 @@ withLock :: TMVar () -> IO a -> IO a
 withLock lockV = E.bracket_
   (STM.atomically $ TMVar.takeTMVar lockV)
   (STM.atomically $ TMVar.putTMVar lockV ())
-
--- | interval of websocket ping frames, which keep idle connections open
--- through proxies
-keepAlivePingSecs :: Int
-keepAlivePingSecs = 30
 
 -- | how long one message may take to reach a connection before it is
 -- closed. A connection, which is not read, takes its events no further than
@@ -186,6 +183,9 @@ webSocketConnection conn = do
              , liveEventSeq = liveEventSeqV
              , currentUnconfirmedTip = currentUnconfirmedTipV
              , currentTipMediantime = currentTipMediantimeV
+             , config = Config
+                 { configWebsocketKeepAlivePingSecs = keepAlivePingSecs
+                 }
              } <- ask
   liftIO $ do
     -- subscribes and reads the state it starts from in one transaction, so
@@ -214,7 +214,8 @@ webSocketConnection conn = do
             )
     runAppT state $ runLogging $ $(logDebug)
       "webSocketConnection: new connection"
-    eresult <- E.tryAny $ WS.withPingThread conn keepAlivePingSecs (return ())
+    eresult <- E.tryAny
+      $ WS.withPingThread conn (fromPositive keepAlivePingSecs) (return ())
       $ do
         -- sent before any event is forwarded, so nothing can overtake them
         send (SequencedMessage (Just lastSeqNo) LiveMessageHello)

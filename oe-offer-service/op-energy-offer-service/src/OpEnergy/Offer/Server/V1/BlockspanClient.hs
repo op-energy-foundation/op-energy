@@ -28,6 +28,7 @@ import qualified Network.WebSockets as WS
 import           Servant.Client (BaseUrl(..))
 
 import           Data.OpEnergy.API.V1.Block (BlockHeight, BlockHeader(..))
+import           Data.OpEnergy.API.V1.Positive (fromPositive)
 import           Data.OpEnergy.API.V1.WebSocketService.Message
                  ( Message(..)
                  , WebsocketRequest(..)
@@ -51,21 +52,21 @@ import           OpEnergy.Error
                  , eitherException
                  )
 
--- | delay between attempts to (re)connect to the blockspan websocket
-reconnectDelayMicroseconds :: Int
-reconnectDelayMicroseconds = 5 * 1000000
-
 -- | Follows the chain tip announced by blockspan service's websocket and
 -- stores it in 'currentUnconfirmedTip'. Any failure of the connection is
 -- logged and the connection is re-established after
--- 'reconnectDelayMicroseconds', so this function never returns and never
--- throws a synchronous exception. 'currentUnconfirmedTip' is 'Nothing'
+-- 'configBlockspanReconnectDelaySecs', so this function never returns and
+-- never throws a synchronous exception. 'currentUnconfirmedTip' is 'Nothing'
 -- until the first tip arrives and again whenever the connection is closed,
 -- as a tip, which is not followed anymore, only gets older while the chain
 -- moves on.
 runBlockspanTipClient :: MonadIO m => AppT m ()
 runBlockspanTipClient = do
-  state@State{ config = Config{ configBlockspanWebsocketURL = burl } } <- ask
+  state@State{ config = Config
+                 { configBlockspanWebsocketURL = burl
+                 , configBlockspanReconnectDelaySecs = delaySecs
+                 }
+             } <- ask
   liftIO $ forever $ do
     runAppT state $ runLogging $ $(logInfo)
       ( "runBlockspanTipClient: connecting to " <> tshow burl )
@@ -86,9 +87,9 @@ runBlockspanTipClient = do
       ( "runBlockspanTipClient: connection to " <> tshow burl
       <> " is closed (" <> either id (const "closed by blockspan service") eresult
       <> "), reconnecting in "
-      <> tshow (reconnectDelayMicroseconds `div` 1000000) <> " seconds"
+      <> tshow (fromPositive delaySecs) <> " seconds"
       )
-    threadDelay reconnectDelayMicroseconds
+    threadDelay (fromPositive delaySecs * 1000000)
 
 -- | requests the current state and then handles every message from
 -- blockspan service until the connection fails
