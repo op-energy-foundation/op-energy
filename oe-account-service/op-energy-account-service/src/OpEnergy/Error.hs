@@ -36,6 +36,7 @@ module OpEnergy.Error
   , secretNotRecoverable
   , secretLoginDisabled
   , secretLoginNotDisabled
+  , secretRotatedConcurrently
   , insufficientBalance
   , invalidServiceSecret
 
@@ -87,6 +88,7 @@ data BadRequestError
   | SecretNotRecoverable
   | SecretLoginDisabled
   | SecretLoginNotDisabled
+  | SecretRotatedConcurrently
   | InsufficientBalance
   | InvalidServiceSecret
   | WalletInvoiceNotFound
@@ -108,6 +110,8 @@ instance Show BadRequestError where
   show SecretNotRecoverable = "account was registered before recoverable secrets; use regenerate"
   show SecretLoginDisabled = "secret link login is disabled for this account; use the password"
   show SecretLoginNotDisabled = "secret link login is not disabled for this account"
+  show SecretRotatedConcurrently =
+    "the account secret was replaced by another request in flight"
   show BlockHeightShouldBeInFuture = "strike's block height should be in the future"
   show StrikeMediantimeShouldBeInFuture = "strikeMediantime should be in the future"
   show StrikeNotFound = "strike not found"
@@ -249,6 +253,15 @@ secretLoginDisabled :: CallstackError
 secretLoginDisabled = CallstackError "" $! BadRequest SecretLoginDisabled
 secretLoginNotDisabled :: CallstackError
 secretLoginNotDisabled = CallstackError "" $! BadRequest SecretLoginNotDisabled
+
+-- | two rotations of the same secret raced and this one lost
+--
+-- The token is good and the body is well formed: the account is simply not
+-- in the state this call read a moment ago, so it answers 409, beside
+-- 'SecretLoginNotDisabled'.
+secretRotatedConcurrently :: CallstackError
+secretRotatedConcurrently =
+  CallstackError "" $! BadRequest SecretRotatedConcurrently
 insufficientBalance :: CallstackError
 insufficientBalance = CallstackError "" $! BadRequest InsufficientBalance
 invalidServiceSecret :: CallstackError
@@ -334,6 +347,8 @@ errorToServerError (BadRequest SecretLoginDisabled) =
 -- a bad request nor a refusal of the caller, which is what 403 says
 errorToServerError (BadRequest SecretLoginNotDisabled) =
   (conflict, tshow SecretLoginNotDisabled)
+errorToServerError (BadRequest SecretRotatedConcurrently) =
+  (conflict, tshow SecretRotatedConcurrently)
 -- a refusal for asking too often is answered as such, so a client can
 -- tell it apart from a request, which is wrong, and wait rather than
 -- change what it sends

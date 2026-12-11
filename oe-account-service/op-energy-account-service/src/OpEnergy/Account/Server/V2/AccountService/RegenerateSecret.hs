@@ -40,6 +40,7 @@ import           OpEnergy.Account.Server.V1.Person
 import           OpEnergy.Error
                  ( eitherThrowJSON, runExceptPrefixT
                  , CallstackError, accountNotFound, secretLoginDisabled
+                 , secretRotatedConcurrently
                  )
 import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
@@ -91,6 +92,11 @@ regenerateSecret token =
       [ PersonId ==. personKey
       , PersonSecretLoginDisabledAt ==. Nothing
       , PersonTokenGeneration ==. personTokenGeneration person
+      -- and the secret this call read, which makes the rotation a
+      -- compare-and-set: two rotations at once would otherwise both
+      -- commit, and the caller of the first would be shown a secret the
+      -- row no longer holds
+      , PersonHashedSecret ==. personHashedSecret person
       ]
       [ PersonHashedSecret =. hashedSecret
       , PersonEncryptedSecret =. Just encryptedSecret
@@ -101,5 +107,7 @@ regenerateSecret token =
       return $! Left $! case mrow of
         Just row | personTokenGeneration row /= personTokenGeneration person ->
           accountNotFound
-        _ -> secretLoginDisabled
+        Just row | isJust (personSecretLoginDisabledAt row) ->
+          secretLoginDisabled
+        _ -> secretRotatedConcurrently
   return $! AccountSecretResult secret
