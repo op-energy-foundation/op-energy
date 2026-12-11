@@ -35,9 +35,9 @@ mkDerivation {
   enableSharedLibraries = true;
   enableLibraryForGhci = true;
   enableSeparateBinOutput = true;
-  testHaskellDepends = [ base hspec text ];
+  testHaskellDepends = [ base hspec text aeson servant ];
   doBenchmark = false;
   doHaddock = false; # we are not using it without sources, so not useful for now, but consumes CI ram during build
-  doCheck = false;
+  doCheck = true; # what an offer id is allowed to be is tested
   license = lib.licenses.bsd3;
 }
