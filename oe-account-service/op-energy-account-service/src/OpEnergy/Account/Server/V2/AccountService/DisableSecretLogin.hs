@@ -11,7 +11,7 @@ module OpEnergy.Account.Server.V2.AccountService.DisableSecretLogin
   , disableSecretLogin
   ) where
 
-import           Control.Monad (when)
+import           Control.Monad (when, join)
 import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
@@ -75,11 +75,23 @@ disableSecretLogin token =
   -- no password behind it would have no way in at all, and no operator
   -- could give it one back
   when (isNothing (personHashedPassword person)) $ throwE passwordNotSet
-  _ <- ExceptT $ withDBTransactionEither "disableSecretLoginTx" $ do
+  -- the generation the caller's token carries rides in the predicate, as
+  -- it does in this endpoint's siblings: authentication is a query of its
+  -- own, so a session, which a password change or a ban revoked while this
+  -- was in flight, would otherwise still change the account. Writing the
+  -- value the row already holds is left alone -- doing this twice is not an
+  -- error, and a disable does not touch the generation
+  _ <- ExceptT $ fmap join $ withDBTransactionEither "disableSecretLoginTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
-    update personKey
+    raised <- updateWhereCount
+      [ PersonId ==. personKey
+      , PersonTokenGeneration ==. personTokenGeneration person
+      ]
       [ PersonSecretLoginDisabledAt =. Just now
       , PersonLastUpdated =. now
       ]
+    -- the token is not one this account accepts any more, which is the
+    -- answer the lookup itself gives for a token it refuses
+    return $! if raised == 1 then Right () else Left accountNotFound
   return NoContent
