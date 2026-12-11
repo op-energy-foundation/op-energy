@@ -7,7 +7,7 @@ module OpEnergy.Account.Server.V2.AccountService.LoginByPassword
   , loginByPassword
   ) where
 
-import           Control.Monad (when)
+import           Control.Monad (when, join)
 import           Data.Maybe (isJust)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.Logger(logError)
@@ -95,7 +95,7 @@ loginByPassword (PasswordLoginRequest dn pw) =
   --
   -- as V2.login: the 'Nothing' of this block means "this account is
   -- banned", so a failed query must not arrive as the same answer
-  mgeneration <- ExceptT $ P.observeDuration accountUpdateLoginsCount
+  generation <- ExceptT $ fmap join $ P.observeDuration accountUpdateLoginsCount
     $ withDBTransactionEither "raiseLoginsCount" $ do
       raised <- updateWhereCount
         [ PersonId ==. personKey
@@ -108,10 +108,22 @@ loginByPassword (PasswordLoginRequest dn pw) =
         , PersonHashedPassword ==. Just (HashedPassword storedHash)
         ]
         [ PersonLoginsCount +=. 1 ]
-      if raised /= 1 then return Nothing else do
-        mrow <- get personKey
-        return $! fmap personTokenGeneration mrow
-  generation <- exceptTMaybeT accountBanned $! return mgeneration
+      if raised /= 1
+        then do
+          -- the two reasons this can match nothing are not the same
+          -- answer: a ban is a 403 about the account, while a password
+          -- changed under this call is the credential being out of date,
+          -- which is what a wrong password is told
+          mrow <- get personKey
+          return $! Left $! case mrow of
+            Just row
+              | personHashedPassword row /= Just (HashedPassword storedHash) ->
+              invalidCredentials
+            _ -> accountBanned
+        else do
+          mrow <- get personKey
+          return $! maybe (Left invalidCredentials)
+            (Right . personTokenGeneration) mrow
   token <- lift $! encryptAccountToken (personUuid person) generation
   return $! LoginResult
     token

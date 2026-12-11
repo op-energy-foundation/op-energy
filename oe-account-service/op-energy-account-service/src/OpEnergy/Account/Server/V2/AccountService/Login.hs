@@ -108,18 +108,21 @@ login secret =
   -- stays comparable; a failed query is now timed too, where before the
   -- exception skipped the observation
   --
-  -- The two checks above are read a moment before this and are not what
-  -- enforces either refusal: both ride in this statement's predicate, so a
-  -- ban or a disable, which commits in between, is a row this no longer
-  -- matches. On no match the row is read back to say which of the two it
-  -- was -- the caller is owed the reason, and a disabled secret is not a
-  -- ban
+  -- Everything the lookup above established rides in this statement's
+  -- predicate, because all of it was read a moment before and any of it
+  -- can have changed since: the ban, the disable, and the secret itself --
+  -- a rotation ('V2.regenerateSecret', 'V2.enableSecretLogin') commits the
+  -- new hash, and the point of rotating is that the old secret stops
+  -- opening the account, including inside this window. On no match the row
+  -- is read back to say which it was, as the caller is owed the reason and
+  -- the three are not the same answer
   generation <- ExceptT $ fmap join $ P.observeDuration accountUpdateLoginsCount
     $ withDBTransactionEither "raiseLoginsCount" $ do
       raised <- updateWhereCount
         [ PersonId ==. personKey
         , PersonBannedAt ==. Nothing
         , PersonSecretLoginDisabledAt ==. Nothing
+        , PersonHashedSecret ==. hashedSecret
         ]
         [ PersonLoginsCount +=. 1 ]
       if raised /= 1
@@ -128,6 +131,10 @@ login secret =
           return $! Left $! case mrow of
             Just row | isJust (personSecretLoginDisabledAt row) ->
               secretLoginDisabled
+            -- the secret this call carries is no longer the account's, so
+            -- it is no more a credential than a wrong one ever was
+            Just row | personHashedSecret row /= hashedSecret ->
+              authenticationFailure
             _ -> accountBanned
         else do
           insertSecretLinkSignInTx personKey notificationUUID now

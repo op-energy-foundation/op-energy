@@ -228,16 +228,19 @@ login secret = do
         notificationUUID <- liftIO generateRandomUUID
         nowUTC <- liftIO getCurrentTime
         let now = utcTimeToPOSIXSeconds nowUTC
-        -- both refusals above ride in this statement's predicate as well,
-        -- as they do in 'V2.login': they are read a moment before this, so
-        -- a ban or a disable, which commits in between, is a row this no
-        -- longer matches. On no match the row says which of the two it was
+        -- as 'V2.login': everything the lookup established rides in this
+        -- statement's predicate, because all of it was read a moment
+        -- before and any of it can have changed since -- the ban, the
+        -- disable, and the secret itself, which a rotation replaces
+        -- precisely so that the old one stops opening the account. On no
+        -- match the row says which it was
         egeneration <- liftIO $! P.observeDuration accountUpdateLoginsCount
           $ flip runSqlPersistMPool pool $ do
             raised <- updateWhereCount
               [ PersonId ==. personKey
               , PersonBannedAt ==. Nothing
               , PersonSecretLoginDisabledAt ==. Nothing
+              , PersonHashedSecret ==. hashedSecret
               ]
               [ PersonLoginsCount +=. 1 ]
             if raised /= 1
@@ -247,6 +250,12 @@ login secret = do
                   Just row | isJust (personSecretLoginDisabledAt row) ->
                     ( err403
                     , "ERROR: login: secret link login is disabled for this account"
+                    )
+                  -- a rotated secret is not this account's any more, so it
+                  -- gets the answer a wrong secret has always had
+                  Just row | personHashedSecret row /= hashedSecret ->
+                    ( err400
+                    , "ERROR: login: failed to find user account with given secret"
                     )
                   _ -> (err403, "ERROR: login: this account is banned")
               else do
