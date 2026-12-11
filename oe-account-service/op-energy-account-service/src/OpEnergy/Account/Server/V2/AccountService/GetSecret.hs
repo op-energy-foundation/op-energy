@@ -8,6 +8,7 @@ module OpEnergy.Account.Server.V2.AccountService.GetSecret
   , getSecret
   ) where
 
+import           Control.Monad (join)
 import           Control.Monad.Trans.Except (ExceptT(..))
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.Logger(logError)
@@ -60,22 +61,37 @@ getSecret token =
                              configAccountTokenEncryptionPrivateKey
                          }
        } <- lift ask
-  (Entity personKey _) <- exceptTMaybeT accountNotFound
+  (Entity personKey authenticated) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
   -- refused rather than returned: a disabled secret opens nothing, and
   -- handing one back would put a dead credential on screen and invite its
   -- owner to keep treating it as the way in.
   --
-  -- Asked of the row rather than of the snapshot the lookup returned, and
-  -- in the same query that reads the secret out: a disable committing
-  -- between the two would otherwise be followed by this handing the secret
-  -- back anyway, which is the one thing the endpoint is there not to do
-  mrow <- ExceptT $ withDBTransactionEither "getSecretTx"
-    $ selectFirst
+  -- Both conditions are asked of the row, in the query that reads the
+  -- secret out, rather than of the snapshot the lookup returned: a disable
+  -- or a revocation committing between the two would otherwise be followed
+  -- by this handing the secret back anyway, which is the one thing the
+  -- endpoint is there not to do. The generation is the token's own, matched
+  -- by the lookup a moment ago, which a ban or a password change can have
+  -- raised since
+  person <- ExceptT $ fmap join $ withDBTransactionEither "getSecretTx" $ do
+    mrow <- selectFirst
       [ PersonId ==. personKey
       , PersonSecretLoginDisabledAt ==. Nothing
+      , PersonTokenGeneration ==. personTokenGeneration authenticated
       ] []
-  (Entity _ person) <- exceptTMaybeT secretLoginDisabled $! return mrow
+    case mrow of
+      Just (Entity _ row) -> return $! Right row
+      -- which of the two it was: the row is read again without the
+      -- conditions, because "your session is gone" and "this secret is not
+      -- a way in" are not the same answer
+      Nothing -> do
+        mplain <- selectFirst [ PersonId ==. personKey ] []
+        return $! Left $! case mplain of
+          Just (Entity _ row)
+            | personTokenGeneration row
+                /= personTokenGeneration authenticated -> accountNotFound
+          _ -> secretLoginDisabled
   encryptedSecret <- exceptTMaybeT secretNotRecoverable
     $! return (personEncryptedSecret person)
   secret <- exceptTMaybeT accountNotFound
