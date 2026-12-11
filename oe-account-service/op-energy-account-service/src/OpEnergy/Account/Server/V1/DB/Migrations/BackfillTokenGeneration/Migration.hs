@@ -34,9 +34,8 @@ import           OpEnergy.Account.Server.V1.Config (Config)
 -- The column is added here rather than left to persistent, because the
 -- custom migrations run before 'runMigration migrateAccount' -- see the
 -- order in 'OpEnergy.Account.Server.V1.DB' -- so the column this reads and
--- writes does not exist yet at this point. 'MarkOpeningBalanceFree' adds
--- 'person.free_sats' the same way and for the same reason. The list cannot
--- be reordered instead: 'migrateAccountDBSchema' decides a DB is new by
+-- writes does not exist yet at this point. The list cannot be reordered
+-- instead: 'migrateAccountDBSchema' decides a DB is new by
 -- finding no 'person' table, so migrating 'person' first would make every
 -- database look old and run every custom migration against an empty one.
 --

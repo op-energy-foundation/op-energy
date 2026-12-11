@@ -13,7 +13,7 @@ module OpEnergy.Account.Server.V2.AccountService.EnableSecretLogin
   ) where
 
 import           Control.Monad (when)
-import           Control.Monad.Trans.Except (throwE)
+import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
@@ -32,7 +32,9 @@ import           Data.OpEnergy.Account.API.V2.AccountSecretResult
 
 import           OpEnergy.Account.Server.V1.Config
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, State(..), runLogging, profile
+                 , withDBTransactionEither
+                 )
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByAccountToken)
 import           OpEnergy.Account.Server.V1.Person
@@ -70,7 +72,6 @@ enableSecretLogin token =
                          , configAccountTokenEncryptionPrivateKey =
                              configAccountTokenEncryptionPrivateKey
                          }
-       , accountDBPool = pool
        } <- lift ask
   (Entity personKey person) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
@@ -87,13 +88,22 @@ enableSecretLogin token =
   -- while the flag still refused it would be a secret the owner has been
   -- handed and cannot use, and clearing the flag first would re-open the
   -- old secret for as long as the two writes are apart
-  liftIO $! flip runSqlPersistMPool pool $ do
+  --
+  -- The check above rides in the predicate too, so that two calls at once
+  -- cannot both find the account disabled and both write a secret: the
+  -- second matches no row, and its caller is told the state was already
+  -- what it asked for rather than handed a secret the row no longer holds
+  raised <- ExceptT $ withDBTransactionEither "enableSecretLoginTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
-    update personKey
+    updateWhereCount
+      [ PersonId ==. personKey
+      , PersonSecretLoginDisabledAt !=. Nothing
+      ]
       [ PersonHashedSecret =. hashedSecret
       , PersonEncryptedSecret =. Just encryptedSecret
       , PersonSecretLoginDisabledAt =. Nothing
       , PersonLastUpdated =. now
       ]
+  when (raised /= 1) $ throwE secretLoginNotDisabled
   return $! AccountSecretResult secret

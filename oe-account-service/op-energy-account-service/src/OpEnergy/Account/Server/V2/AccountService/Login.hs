@@ -7,7 +7,7 @@ module OpEnergy.Account.Server.V2.AccountService.Login
   , login
   ) where
 
-import           Control.Monad (when)
+import           Control.Monad (when, join)
 import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
@@ -46,7 +46,7 @@ import           OpEnergy.Account.Server.V1.Person
 import           OpEnergy.Error
                  ( eitherThrowJSON, runExceptPrefixT
                  , CallstackError, authenticationFailure, accountBanned
-                 , secretLoginDisabled
+                 , secretLoginDisabled, accountNotFound
                  )
 import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
@@ -107,18 +107,33 @@ login secret =
   -- account is banned". The metric still wraps the call, so the timing
   -- stays comparable; a failed query is now timed too, where before the
   -- exception skipped the observation
-  mgeneration <- ExceptT $ P.observeDuration accountUpdateLoginsCount
+  --
+  -- The two checks above are read a moment before this and are not what
+  -- enforces either refusal: both ride in this statement's predicate, so a
+  -- ban or a disable, which commits in between, is a row this no longer
+  -- matches. On no match the row is read back to say which of the two it
+  -- was -- the caller is owed the reason, and a disabled secret is not a
+  -- ban
+  generation <- ExceptT $ fmap join $ P.observeDuration accountUpdateLoginsCount
     $ withDBTransactionEither "raiseLoginsCount" $ do
       raised <- updateWhereCount
         [ PersonId ==. personKey
         , PersonBannedAt ==. Nothing
+        , PersonSecretLoginDisabledAt ==. Nothing
         ]
         [ PersonLoginsCount +=. 1 ]
-      if raised /= 1 then return Nothing else do
-        insertSecretLinkSignInTx personKey notificationUUID now
-        mrow <- get personKey
-        return $! fmap personTokenGeneration mrow
-  generation <- exceptTMaybeT accountBanned $! return mgeneration
+      if raised /= 1
+        then do
+          mrow <- get personKey
+          return $! Left $! case mrow of
+            Just row | isJust (personSecretLoginDisabledAt row) ->
+              secretLoginDisabled
+            _ -> accountBanned
+        else do
+          insertSecretLinkSignInTx personKey notificationUUID now
+          mrow <- get personKey
+          return $! maybe (Left accountNotFound)
+            (Right . personTokenGeneration) mrow
   token <- lift $! encryptAccountToken (personUuid person) generation
   return $! LoginResult
     token

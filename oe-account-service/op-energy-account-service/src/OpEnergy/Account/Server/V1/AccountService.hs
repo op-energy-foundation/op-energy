@@ -228,27 +228,47 @@ login secret = do
         notificationUUID <- liftIO generateRandomUUID
         nowUTC <- liftIO getCurrentTime
         let now = utcTimeToPOSIXSeconds nowUTC
-        mgeneration <- liftIO $! P.observeDuration accountUpdateLoginsCount
+        -- both refusals above ride in this statement's predicate as well,
+        -- as they do in 'V2.login': they are read a moment before this, so
+        -- a ban or a disable, which commits in between, is a row this no
+        -- longer matches. On no match the row says which of the two it was
+        egeneration <- liftIO $! P.observeDuration accountUpdateLoginsCount
           $ flip runSqlPersistMPool pool $ do
             raised <- updateWhereCount
               [ PersonId ==. personKey
               , PersonBannedAt ==. Nothing
+              , PersonSecretLoginDisabledAt ==. Nothing
               ]
               [ PersonLoginsCount +=. 1 ]
-            if raised /= 1 then return Nothing else do
-              -- this route accepts a secret as readily as the V2 one, so
-              -- it announces a login as readily: a notification, which
-              -- only one of them writes, leaves the other a way to sign
-              -- in unannounced
-              insertSecretLinkSignInTx personKey notificationUUID now
-              mrow <- get personKey
-              return $! fmap personTokenGeneration mrow
-        generation <- case mgeneration of
-          Just found -> return found
-          Nothing -> do
-            let err = "ERROR: login: this account is banned"
+            if raised /= 1
+              then do
+                mrow <- get personKey
+                return $! Left $! case mrow of
+                  Just row | isJust (personSecretLoginDisabledAt row) ->
+                    ( err403
+                    , "ERROR: login: secret link login is disabled for this account"
+                    )
+                  _ -> (err403, "ERROR: login: this account is banned")
+              else do
+                -- this route accepts a secret as readily as the V2 one, so
+                -- it announces a login as readily: a notification, which
+                -- only one of them writes, leaves the other a way to sign
+                -- in unannounced
+                insertSecretLinkSignInTx personKey notificationUUID now
+                mrow <- get personKey
+                return $! maybe
+                  ( Left
+                    ( err400
+                    , "ERROR: login: failed to find user account with given secret"
+                    )
+                  )
+                  (Right . personTokenGeneration)
+                  mrow
+        generation <- case egeneration of
+          Right found -> return found
+          Left (status, err) -> do
             runLogging $ $(logError) err
-            throwJSON err403 err
+            throwJSON status err
         encryptAccountToken (personUuid person) generation
 
 -- | 2 * O(ln n): lookup + update. This function returns Nothing if there is no Person exist in DB with given hashed secret. Otherwise, it will update LastSeenTime to the current UTC time and returns (Entity Person)

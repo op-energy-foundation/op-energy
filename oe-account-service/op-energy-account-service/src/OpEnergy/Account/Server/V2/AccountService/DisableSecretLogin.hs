@@ -12,7 +12,7 @@ module OpEnergy.Account.Server.V2.AccountService.DisableSecretLogin
   ) where
 
 import           Control.Monad (when)
-import           Control.Monad.Trans.Except (throwE)
+import           Control.Monad.Trans.Except (ExceptT(..), throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
@@ -27,7 +27,9 @@ import           Servant (NoContent(..))
 import qualified Data.OpEnergy.Account.API.V1.Account as API
 
 import           OpEnergy.Account.Server.V1.Class
-                 ( AppM, State(..), runLogging, profile)
+                 ( AppM, State(..), runLogging, profile
+                 , withDBTransactionEither
+                 )
 import           OpEnergy.Account.Server.V1.AccountService
                  ( mgetPersonByAccountToken)
 import           OpEnergy.Account.Server.V1.Person
@@ -63,7 +65,7 @@ disableSecretLogin
 disableSecretLogin token =
     let name = "V2.disableSecretLogin"
     in profile name $ runExceptPrefixT name $ do
-  State{ accountDBPool = pool
+  State{
        } <- lift ask
   (Entity personKey person) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
@@ -73,7 +75,7 @@ disableSecretLogin token =
   -- no password behind it would have no way in at all, and no operator
   -- could give it one back
   when (isNothing (personHashedPassword person)) $ throwE passwordNotSet
-  liftIO $! flip runSqlPersistMPool pool $ do
+  _ <- ExceptT $ withDBTransactionEither "disableSecretLoginTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
     update personKey

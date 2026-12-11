@@ -78,12 +78,19 @@ regenerateSecret token =
   encryptedSecret <- liftIO
     $! encryptSecret configAccountTokenEncryptionPrivateKey secret
   let hashedSecret = API.hashSBS configSalt API.unAccountSecret secret
-  _ <- ExceptT $ withDBTransactionEither "regenerateSecretTx" $ do
+  -- the check above rides in the predicate as well: a disable, which
+  -- commits in between, would otherwise be followed by this rotation and
+  -- its caller handed a secret that opens nothing
+  raised <- ExceptT $ withDBTransactionEither "regenerateSecretTx" $ do
     nowUTC <- liftIO getCurrentTime
     let now = utcTimeToPOSIXSeconds nowUTC
-    update personKey
+    updateWhereCount
+      [ PersonId ==. personKey
+      , PersonSecretLoginDisabledAt ==. Nothing
+      ]
       [ PersonHashedSecret =. hashedSecret
       , PersonEncryptedSecret =. Just encryptedSecret
       , PersonLastUpdated =. now
       ]
+  when (raised /= 1) $ throwE secretLoginDisabled
   return $! AccountSecretResult secret
