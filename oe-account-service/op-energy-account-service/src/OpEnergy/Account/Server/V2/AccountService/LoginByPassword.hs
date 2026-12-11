@@ -86,21 +86,19 @@ loginByPassword (PasswordLoginRequest dn pw) =
   -- checked after the password, so a wrong password tells a stranger
   -- nothing about whether the account exists or was banned
   when (isJust (personBannedAt person)) $ throwE accountBanned
-  -- raised by the statement, which reads it back, and not by writing a
-  -- number worked out beforehand: a ban raises the same counter to revoke
-  -- the tokens an account holds ('V2.AdminAPI.BanUser'), and a write of
-  -- "the value I read plus one" lands on top of it and puts the counter
-  -- back where the ban moved it from -- so a token issued here would
-  -- match again if the ban were ever lifted
-  -- raised only while the account is still unbanned, and read back in
-  -- the same transaction. The check above happens a moment before this,
-  -- and a ban raises the same counter to revoke the tokens an account
-  -- holds: without the condition, a ban committing in between would be
-  -- followed by this increment and the token would carry the count the
-  -- row then holds, so it would match again if the ban were ever lifted
-  -- by hand. Either this wins and the ban's own increment leaves the
-  -- token dead, or the ban wins and nothing is issued
-  mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
+  -- the logins count is raised as a statistic only: what the token carries
+  -- is the generation, which signing in does not touch, so this leaves the
+  -- account's other devices signed in.
+  --
+  -- Still conditional on the account being unbanned, and the generation
+  -- read back inside the same statement: a ban raises the generation to
+  -- revoke the tokens an account holds ('V2.AdminAPI.BanUser'), and the
+  -- check above happens a moment before this. Without the condition a ban
+  -- committing in between would be followed by a token carrying the
+  -- generation this read saw, which the ban has already moved past. Either
+  -- this wins and the ban's own raise leaves the token dead, or the ban
+  -- wins and nothing is issued
+  mgeneration <- liftIO $! P.observeDuration accountUpdateLoginsCount
     $ flip runSqlPersistMPool pool $ do
       raised <- updateWhereCount
         [ PersonId ==. personKey
@@ -109,11 +107,11 @@ loginByPassword (PasswordLoginRequest dn pw) =
         [ PersonLoginsCount +=. 1 ]
       if raised /= 1 then return Nothing else do
         mrow <- get personKey
-        return $! fmap personLoginsCount mrow
-  loginsCount <- exceptTMaybeT accountBanned $! return mcounted
+        return $! fmap personTokenGeneration mrow
+  generation <- exceptTMaybeT accountBanned $! return mgeneration
   token <- liftIO $ P.observeDuration accountTokenEncrypt
     $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey
-    $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)
+    $! LBS.toStrict $! Aeson.encode (personUuid person, generation)
   return $! LoginResult
     (API.verifyAccountToken $! Text.decodeUtf8 token)
     (apiModelUUIDPerson $ personUuid person)

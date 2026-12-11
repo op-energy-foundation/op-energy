@@ -123,6 +123,10 @@ register mRequestedName = do
           -- a password exists to take its place
           , personSecretLoginDisabledAt = Nothing
           , personLoginsCount = 0
+          -- the first token this account is handed carries 0; a ban or a
+          -- password raises it and every token out there stops being
+          -- accepted
+          , personTokenGeneration = 0
           , personBalance = Sats configStartingBalanceSats
           , personFreeSats = Sats configStartingBalanceSats
           -- a new account has won nothing yet: what the gift wins arrives
@@ -228,14 +232,19 @@ login secret = do
         -- again if the ban were ever lifted
         -- the counter is raised only while the account is still unbanned,
         -- and the row is read back in the same transaction. A ban raises
-        -- the same counter to revoke the tokens an account holds, and it
-        -- reads bannedAt a moment before this: without the condition, a
-        -- ban committing in between would be followed by this increment
-        -- and the token would carry the count the row then holds -- so it
-        -- would match again if the ban were ever lifted by hand. Either
-        -- this wins and the ban's own increment leaves the token dead, or
-        -- the ban wins and nothing is issued
-        mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
+        -- the logins count is raised as a statistic only: what a token
+        -- carries is the generation, which this does not touch, so signing
+        -- in here leaves every other device signed in.
+        --
+        -- Still conditional on the account being unbanned, and the
+        -- generation still read back inside the same statement: a ban
+        -- raises the generation to revoke the tokens an account holds, and
+        -- bannedAt was read a moment before this. Without the condition a
+        -- ban committing in between would be followed by a token carrying
+        -- the generation this read saw, which the ban has already moved
+        -- past. Either this wins and the ban's own raise leaves the token
+        -- dead, or the ban wins and nothing is issued
+        mgeneration <- liftIO $! P.observeDuration accountUpdateLoginsCount
           $ flip runSqlPersistMPool pool $ do
             raised <- updateWhereCount
               [ PersonId ==. personKey
@@ -244,14 +253,14 @@ login secret = do
               [ PersonLoginsCount +=. 1 ]
             if raised /= 1 then return Nothing else do
               mrow <- get personKey
-              return $! fmap personLoginsCount mrow
-        loginsCount <- case mcounted of
-          Just counted -> return counted
+              return $! fmap personTokenGeneration mrow
+        generation <- case mgeneration of
+          Just found -> return found
           Nothing -> do
             let err = "ERROR: login: this account is banned"
             runLogging $ $(logError) err
             throwJSON err403 err
-        token <- liftIO $ P.observeDuration accountTokenEncrypt $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)
+        token <- liftIO $ P.observeDuration accountTokenEncrypt $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey $! LBS.toStrict $! Aeson.encode (personUuid person, generation)
         return $! API.verifyAccountToken $! Text.decodeUtf8 token
 
 -- | 2 * O(ln n): lookup + update. This function returns Nothing if there is no Person exist in DB with given hashed secret. Otherwise, it will update LastSeenTime to the current UTC time and returns (Entity Person)
@@ -322,7 +331,7 @@ mgetPersonByAccountToken token = do
           return mtuple
     case mtuple of
       Nothing-> return Nothing
-      Just (uuid, loginsCount) -> do
+      Just (uuid, generation) -> do
         nowUTC <- liftIO getCurrentTime
         let now = utcTimeToPOSIXSeconds nowUTC
         P.observeDuration accountDBLookup $ liftIO $! flip runSqlPersistMPool pool $ do
@@ -331,7 +340,7 @@ mgetPersonByAccountToken token = do
           -- service, which asks this one -- refuses it from here on
           mperson <- selectFirst
             [ PersonUuid ==. uuid
-            , PersonLoginsCount ==. loginsCount
+            , PersonTokenGeneration ==. generation
             , PersonBannedAt ==. Nothing
             ] []
           case mperson of

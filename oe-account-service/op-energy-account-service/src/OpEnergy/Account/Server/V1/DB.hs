@@ -58,6 +58,8 @@ import qualified OpEnergy.Account.Server.V1.DB.Migrations.BackfillLedgerOpeningB
                  as BackfillLedgerOpeningBalance
 import qualified OpEnergy.Account.Server.V1.DB.Migrations.MarkOpeningBalanceFree.Migration
                  as MarkOpeningBalanceFree
+import qualified OpEnergy.Account.Server.V1.DB.Migrations.BackfillTokenGeneration.Migration
+                 as BackfillTokenGeneration
 import           OpEnergy.Account.Server.V1.Person
 import           OpEnergy.BlockTimeStrike.Server.V1.DB.Migrations.SplitBlockTimeStrikeObservedFromBlockTimeStrike
                    ( transformBlockTimeStrikeGuessGuessFromTextToBool
@@ -249,6 +251,7 @@ accountDBMigrations =
   , BackfillLedgerOpeningBalance.migration
   , DropOversizedWalletPaymentInvoices.migration
   , MarkOpeningBalanceFree.migration
+  , BackfillTokenGeneration.migration
   ]
 
 -- | custom migration procedure

@@ -91,9 +91,11 @@ banUser targetUUID token =
     let now = utcTimeToPOSIXSeconds nowUTC
     update targetKey
       [ PersonBannedAt =. Just now
-      -- the token carries this counter and is matched on it, so raising it
-      -- revokes every token this account already holds
-      , PersonLoginsCount +=. 1
+      -- the token carries this number and is matched on it, so raising it
+      -- revokes every token this account already holds. The logins count is
+      -- left alone: it says how many times the account signed in, which a
+      -- ban does not change
+      , PersonTokenGeneration +=. 1
       , PersonLastUpdated =. now
       ]
     -- in the same transaction as the ban, which is what the log is for: an

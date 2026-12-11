@@ -82,6 +82,7 @@ library
                    , OpEnergy.Account.Server.V1.DB.Migrations.BackfillLedgerOpeningBalance.Migration
                    , OpEnergy.Account.Server.V1.DB.Migrations.DropOversizedWalletPaymentInvoices.Migration
                    , OpEnergy.Account.Server.V1.DB.Migrations.MarkOpeningBalanceFree.Migration
+                   , OpEnergy.Account.Server.V1.DB.Migrations.BackfillTokenGeneration.Migration
                    , OpEnergy.Account.Server.V2
                    , OpEnergy.Account.Server.V2.AccountService.Login
                    , OpEnergy.Account.Server.V2.AccountService.SetPassword
