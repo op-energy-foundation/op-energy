@@ -16,6 +16,9 @@ import           Data.OpEnergy.Account.API.V2.SetPasswordRequest
 import           Data.OpEnergy.Account.API.V2.PasswordLoginRequest
                  ( PasswordLoginRequest
                  )
+import           Data.OpEnergy.Account.API.V2.SetPasswordResult
+                 ( SetPasswordResult
+                 )
 import           Data.OpEnergy.Account.API.V2.LoginResult
                  ( LoginResult
                  )
@@ -35,7 +38,7 @@ import qualified OpEnergy.Account.Server.V2.AccountService.LoginByPassword
 handlers :: ServerT PasswordAPI (AppT Handler)
 handlers
   = ( SetPassword.setPasswordHandler
-      :: API.AccountToken -> SetPasswordRequest -> AppM NoContent
+      :: API.AccountToken -> SetPasswordRequest -> AppM SetPasswordResult
     )
 
   :<|> ( LoginByPassword.loginByPasswordHandler

@@ -1,5 +1,5 @@
 {-- | Handler wiring for the Secret API subset (GET secret, POST
- - secret/regenerate).
+ - secret/regenerate, POST secret/disable, POST secret/enable).
  -}
 {-# LANGUAGE GADTs                      #-}
 module OpEnergy.Account.Server.V2.SecretAPI
@@ -22,6 +22,10 @@ import qualified OpEnergy.Account.Server.V2.AccountService.GetSecret
                  as GetSecret
 import qualified OpEnergy.Account.Server.V2.AccountService.RegenerateSecret
                  as RegenerateSecret
+import qualified OpEnergy.Account.Server.V2.AccountService.DisableSecretLogin
+                 as DisableSecretLogin
+import qualified OpEnergy.Account.Server.V2.AccountService.EnableSecretLogin
+                 as EnableSecretLogin
 
 -- | see Data.OpEnergy.Account.API.V2.SecretAPI for the API definition
 handlers :: ServerT SecretAPI (AppT Handler)
@@ -31,5 +35,13 @@ handlers
     )
 
   :<|> ( RegenerateSecret.regenerateSecretHandler
+         :: API.AccountToken -> AppM AccountSecretResult
+       )
+
+  :<|> ( DisableSecretLogin.disableSecretLoginHandler
+         :: API.AccountToken -> AppM NoContent
+       )
+
+  :<|> ( EnableSecretLogin.enableSecretLoginHandler
          :: API.AccountToken -> AppM AccountSecretResult
        )
