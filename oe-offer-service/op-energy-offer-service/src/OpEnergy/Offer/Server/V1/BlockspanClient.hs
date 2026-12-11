@@ -18,6 +18,7 @@ import qualified Control.Concurrent.STM.TVar as TVar
 import qualified Control.Exception.Safe as E
 import           Control.Exception (evaluate)
 import           Data.Text (Text)
+import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.ByteString.Lazy as BS
 import           Data.Word (Word64)
@@ -99,8 +100,13 @@ receiveTipInLoop state conn = do
       ( Aeson.decode (BS.fromStrict (Text.encodeUtf8 tmsg)) :: Maybe Message )
     case emsg of
       Right (Just msg) -> runAppT state $ handleMessage msg
+      -- the message itself is not logged: it is whatever the other end of
+      -- the socket sent, of whatever length, and the log is not the place
+      -- to repeat it back
       _ -> runAppT state $ runLogging $ $(logDebug)
-        ( "receiveTipInLoop: ignoring unexpected message: " <> tmsg )
+        ( "receiveTipInLoop: ignoring a message of "
+        <> tshow (Text.length tmsg)
+        <> " characters, which this service does not expect" )
 
 -- | stores the chain tip from a message of blockspan service and publishes
 -- 'LiveMessageBlockNew' when its height or mediantime has changed. Blockspan
