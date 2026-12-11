@@ -25,8 +25,11 @@ import           Data.OpEnergy.Account.API.V2.PayInvoiceResult
                  )
 import           Data.OpEnergy.Account.API.V2.WalletAPI (WalletAPI)
 import           Data.OpEnergy.Account.API.V2.WalletInfo (WalletInfo)
-import           Data.OpEnergy.Account.API.V2.WalletTransactionsResult
-                 ( WalletTransactionsResult
+import           Data.OpEnergy.Account.API.V2.PagingResult
+                 ( PagingResult
+                 )
+import           Data.OpEnergy.Account.API.V2.WalletTransaction
+                 ( WalletTransaction
                  )
 import           OpEnergy.Account.Server.V1.Class
                  ( AppM, AppT
@@ -64,5 +67,5 @@ handlers
   :<|> ( GetTransactions.getWalletTransactionsHandler
          :: API.AccountToken
          -> Maybe (Natural Int)
-         -> AppM WalletTransactionsResult
+         -> AppM (PagingResult WalletTransaction)
        )

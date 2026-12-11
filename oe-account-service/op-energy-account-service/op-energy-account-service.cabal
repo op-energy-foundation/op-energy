@@ -213,6 +213,8 @@ test-suite op-energy-account-service-test
     hs-source-dirs: test
     main-is:        Spec.hs
     build-depends:    base
+                    , aeson
+                    , containers
                     , hspec
                     , op-energy-account-service
                     , op-energy-account-api

@@ -86,7 +86,7 @@ library
                    , Data.OpEnergy.Account.API.V2.WalletInfo
                    , Data.OpEnergy.Account.API.V2.WalletTransaction
                    , Data.OpEnergy.Account.API.V2.WalletTransactionId
-                   , Data.OpEnergy.Account.API.V2.WalletTransactionsResult
+                   , Data.OpEnergy.Account.API.V2.PagingResult
                    , Data.OpEnergy.Account.API.V2.CreateInvoiceRequest
                    , Data.OpEnergy.Account.API.V2.CreateInvoiceResult
                    , Data.OpEnergy.Account.API.V2.PayInvoiceRequest
