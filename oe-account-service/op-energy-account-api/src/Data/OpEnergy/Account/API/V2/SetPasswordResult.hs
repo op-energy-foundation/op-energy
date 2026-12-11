@@ -1,10 +1,11 @@
+{-# LANGUAGE DeriveDataTypeable         #-}
 {-# LANGUAGE DeriveGeneric              #-}
-{-# LANGUAGE DuplicateRecordFields      #-}
 {-# LANGUAGE OverloadedStrings          #-}
+{-# LANGUAGE DuplicateRecordFields      #-}
 module Data.OpEnergy.Account.API.V2.SetPasswordResult
   ( SetPasswordResult(..)
   , defaultSetPasswordResult
-  )where
+  ) where
 
 import           Data.Typeable (Typeable)
 import           GHC.Generics (Generic)

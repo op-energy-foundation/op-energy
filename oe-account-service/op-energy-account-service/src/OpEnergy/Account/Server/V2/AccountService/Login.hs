@@ -14,12 +14,8 @@ import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
 import           Data.Maybe (isJust)
-import qualified Data.Text.Encoding as Text
-import qualified Data.ByteString.Lazy as LBS
 
 import           Database.Persist.Postgresql
-import qualified Data.Aeson as Aeson
-import qualified Web.ClientSession as ClientSession
 import qualified Prometheus as P
 
 import qualified Data.OpEnergy.Account.API.V1.Hash as API
@@ -33,7 +29,7 @@ import           OpEnergy.Account.Server.V1.Class
                  ( AppM, State(..), runLogging, profile)
 import           OpEnergy.Account.Server.V1.Metrics(MetricsState(..))
 import           OpEnergy.Account.Server.V1.AccountService
-                 ( mgetPersonByHashedSecret)
+                 ( mgetPersonByHashedSecret, encryptAccountToken)
 import           OpEnergy.Account.Server.V1.Person
 
 import           OpEnergy.Error
@@ -62,12 +58,9 @@ login secret =
     let name = "V2.login"
     in profile name $ runExceptPrefixT name $ do
   State{ config = Config { configSalt = configSalt
-                         , configAccountTokenEncryptionPrivateKey =
-                           configAccountTokenEncryptionPrivateKey
                          }
        , accountDBPool = pool
-       , metrics = MetricsState { accountTokenEncrypt = accountTokenEncrypt
-                                , accountUpdateLoginsCount = accountUpdateLoginsCount
+       , metrics = MetricsState { accountUpdateLoginsCount = accountUpdateLoginsCount
                                 }
        } <- lift ask
   let hashedSecret = API.hashSBS configSalt API.unAccountSecret secret
@@ -85,14 +78,16 @@ login secret =
   -- is the generation, which signing in does not touch, so this leaves the
   -- account's other devices signed in.
   --
-  -- Still conditional on the account being unbanned, and the generation
-  -- read back inside the same statement: a ban raises the generation to
-  -- revoke the tokens an account holds ('V2.AdminAPI.BanUser'), and the
-  -- checks above happen a moment before this. Without the condition a ban
-  -- committing in between would be followed by a token carrying the
-  -- generation this read saw, which the ban has already moved past. Either
-  -- this wins and the ban's own raise leaves the token dead, or the ban
-  -- wins and nothing is issued
+  -- Still conditional on the account being unbanned, and that condition is
+  -- what makes the generation read below trustworthy: the statement takes
+  -- the row's lock, so no ban can commit between it and the read. A ban
+  -- raises the generation to revoke the tokens an account holds
+  -- ('V2.AdminAPI.BanUser') and the checks above happen a moment before
+  -- this. Either the ban is already committed, the condition matches no row
+  -- and nothing is issued, or it commits afterwards and its raise leaves
+  -- the token this issues dead. Without the condition the read would simply
+  -- pick up the generation the ban had just committed, and the token would
+  -- carry a live number
   mgeneration <- liftIO $! P.observeDuration accountUpdateLoginsCount
     $ flip runSqlPersistMPool pool $ do
       raised <- updateWhereCount
@@ -104,11 +99,9 @@ login secret =
         mrow <- get personKey
         return $! fmap personTokenGeneration mrow
   generation <- exceptTMaybeT accountBanned $! return mgeneration
-  token <- liftIO $ P.observeDuration accountTokenEncrypt
-    $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey
-    $! LBS.toStrict $! Aeson.encode (personUuid person, generation)
+  token <- lift $! encryptAccountToken (personUuid person) generation
   return $! LoginResult
-    (API.verifyAccountToken $! Text.decodeUtf8 token)
+    token
     (apiModelUUIDPerson $ personUuid person)
     (personDisplayName person)
     (isJust (personHashedPassword person))

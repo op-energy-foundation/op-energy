@@ -1,10 +1,10 @@
 {-- | V2 ban handler: removes an account from the platform.
  -
  - A ban does two things: it records when it happened, so the account is
- - refused from then on, and it bumps the logins count, which is what the
- - account token carries and is matched on, so every token already handed
- - out stops resolving. There is no session table to clear: the counter is
- - the session.
+ - refused from then on, and it bumps the token generation, which is what
+ - the account token carries and is matched on, so every token already
+ - handed out stops resolving. There is no session table to clear: the
+ - generation is the session.
  -
  - What it does not do is touch the account's offers. That service owns the
  - offers and the money staked in them, nothing here can reach across to

@@ -17,10 +17,6 @@ import           Data.Time.Clock.POSIX(utcTimeToPOSIXSeconds)
 
 import           Database.Persist.Postgresql
 import qualified Crypto.BCrypt as BCrypt
-import qualified Data.Aeson as Aeson
-import qualified Data.ByteString.Lazy as LBS
-import qualified Web.ClientSession as ClientSession
-import qualified Prometheus as P
 
 import qualified Data.OpEnergy.Account.API.V1.Account as API
 import           Data.OpEnergy.Account.API.V1.Password
@@ -33,17 +29,16 @@ import           Data.OpEnergy.Account.API.V2.SetPasswordResult
                  ( SetPasswordResult(..)
                  )
 
-import           OpEnergy.Account.Server.V1.Config
 import           OpEnergy.Account.Server.V1.Class
                  ( AppM, State(..), runLogging, profile)
-import           OpEnergy.Account.Server.V1.Metrics(MetricsState(..))
 import           OpEnergy.Account.Server.V1.AccountService
-                 ( mgetPersonByAccountToken)
+                 ( mgetPersonByAccountToken, encryptAccountToken)
 import           OpEnergy.Account.Server.V1.Person
 
 import           OpEnergy.Error
                  ( eitherThrowJSON, runExceptPrefixT
-                 , CallstackError, accountNotFound
+                 , CallstackError, accountNotFound, accountBanned
+                 , unspecified
                  )
 import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
@@ -67,16 +62,11 @@ setPassword
 setPassword token (SetPasswordRequest (Password rawPw)) =
     let name = "V2.setPassword"
     in profile name $ runExceptPrefixT name $ do
-  State{ config = Config { configAccountTokenEncryptionPrivateKey =
-                             configAccountTokenEncryptionPrivateKey
-                         }
-       , accountDBPool = pool
-       , metrics = MetricsState { accountTokenEncrypt = accountTokenEncrypt
-                                }
+  State{ accountDBPool = pool
        } <- lift ask
   (Entity personKey person) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
-  hashed <- exceptTMaybeT accountNotFound
+  hashed <- exceptTMaybeT (unspecified "failed to hash the password")
     $ liftIO $! BCrypt.hashPasswordUsingPolicy
       BCrypt.fastBcryptHashingPolicy
       (Text.encodeUtf8 rawPw)
@@ -84,27 +74,32 @@ setPassword token (SetPasswordRequest (Password rawPw)) =
   -- there is no moment where the new password is in force and the tokens
   -- the old one guarded are still accepted. Someone, who sets a password
   -- because they believe another person is in their account, is owed that:
-  -- today the other person's session simply survives it.
+  -- before this, the other person's session simply survived it.
   --
-  -- Read back rather than worked out here, for the reason the logins
-  -- handle it: a ban raises the same number, and writing "what I read plus
-  -- one" would put it back where the ban moved it from.
-  generation <- exceptTMaybeT accountNotFound
+  -- Conditional on the account being unbanned, as every other raise of the
+  -- generation is: an unconditional write would raise it past the ban's own
+  -- and mint a token carrying a live number, which the lookup refuses only
+  -- while bannedAt stands -- so clearing a ban by hand, which is how it is
+  -- done here, would bring that token back with it. The condition takes the
+  -- row's lock, so the generation read below cannot be one a committed ban
+  -- has not yet raised, and no ban can commit before this returns
+  generation <- exceptTMaybeT accountBanned
     $ liftIO $! flip runSqlPersistMPool pool $ do
       nowUTC <- liftIO getCurrentTime
       let now = utcTimeToPOSIXSeconds nowUTC
-      update personKey
+      raised <- updateWhereCount
+        [ PersonId ==. personKey
+        , PersonBannedAt ==. Nothing
+        ]
         [ PersonHashedPassword =. Just (HashedPassword (Text.decodeUtf8 hashed))
         , PersonTokenGeneration +=. 1
         , PersonLastUpdated =. now
         ]
-      mrow <- get personKey
-      return $! fmap personTokenGeneration mrow
+      if raised /= 1 then return Nothing else do
+        mrow <- get personKey
+        return $! fmap personTokenGeneration mrow
   -- the caller's own token was revoked a line ago along with the rest, so
   -- it is handed the replacement rather than being signed out of the
   -- account it has just secured
-  newToken <- liftIO $! P.observeDuration accountTokenEncrypt
-    $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey
-    $! LBS.toStrict $! Aeson.encode (personUuid person, generation)
-  return $! SetPasswordResult
-    (API.verifyAccountToken $! Text.decodeUtf8 newToken)
+  newToken <- lift $! encryptAccountToken (personUuid person) generation
+  return $! SetPasswordResult newToken

@@ -321,6 +321,15 @@ describeError (CallstackError callstack err) =
   callstack <> ": " <> snd (errorToServerError err)
 
 -- | 429, which servant does not name
+-- | 409, which servant does not name
+conflict :: ServerError
+conflict = ServerError
+  { errHTTPCode = 409
+  , errReasonPhrase = "Conflict"
+  , errBody = ""
+  , errHeaders = []
+  }
+
 tooManyRequests :: ServerError
 tooManyRequests = ServerError
   { errHTTPCode = 429
@@ -344,6 +353,11 @@ errorToServerError (BadRequest NotAModerator) = (err403, tshow NotAModerator)
 -- refusal as forbidden
 errorToServerError (BadRequest SecretLoginDisabled) =
   (err403, tshow SecretLoginDisabled)
+-- the token is good and the body is well formed: the secret is already a
+-- way in, so what is asked for is the state the row already holds. Neither
+-- a bad request nor a refusal of the caller, which is what 403 says
+errorToServerError (BadRequest SecretLoginNotDisabled) =
+  (conflict, tshow SecretLoginNotDisabled)
 -- a refusal for asking too often is answered as such, so a client can
 -- tell it apart from a request, which is wrong, and wait rather than
 -- change what it sends
