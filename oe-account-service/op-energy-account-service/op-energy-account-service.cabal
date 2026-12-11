@@ -94,6 +94,8 @@ library
                    , OpEnergy.Account.Server.V1.BIP39Words
                    , OpEnergy.Account.Server.V2.AccountService.GetSecret
                    , OpEnergy.Account.Server.V2.AccountService.RegenerateSecret
+                   , OpEnergy.Account.Server.V2.AccountService.DisableSecretLogin
+                   , OpEnergy.Account.Server.V2.AccountService.EnableSecretLogin
                    , OpEnergy.Account.Server.V2.AccountService.Whoami
                    , OpEnergy.Account.Server.V2.AccountService.DeductBalance
                    , OpEnergy.Account.Server.V2.AccountService.CreditBalance

@@ -8,9 +8,12 @@ module OpEnergy.Account.Server.V2.AccountService.GetSecret
   , getSecret
   ) where
 
+import           Control.Monad (when)
+import           Control.Monad.Trans.Except (throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
+import           Data.Maybe (isJust)
 
 import           Database.Persist (Entity(..))
 
@@ -29,6 +32,7 @@ import           OpEnergy.Account.Server.V1.Person
 import           OpEnergy.Error
                  ( eitherThrowJSON, runExceptPrefixT
                  , CallstackError, accountNotFound, secretNotRecoverable
+                 , secretLoginDisabled
                  )
 import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
@@ -56,6 +60,10 @@ getSecret token =
        } <- lift ask
   (Entity _ person) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
+  -- refused rather than returned: a disabled secret opens nothing, and
+  -- handing one back would put a dead credential on screen and invite its
+  -- owner to keep treating it as the way in
+  when (isJust (personSecretLoginDisabledAt person)) $ throwE secretLoginDisabled
   encryptedSecret <- exceptTMaybeT secretNotRecoverable
     $! return (personEncryptedSecret person)
   secret <- exceptTMaybeT accountNotFound

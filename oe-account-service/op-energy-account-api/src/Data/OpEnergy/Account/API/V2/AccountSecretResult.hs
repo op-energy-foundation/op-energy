@@ -18,7 +18,7 @@ import           Data.OpEnergy.Account.API.V1.Account
                  , defaultAccountSecret
                  )
 
--- | result of the 'secret' and 'secret/regenerate' API calls
+-- | result of the 'secret', 'secret/regenerate' and 'secret/enable' API calls
 data AccountSecretResult = AccountSecretResult
   { accountSecret :: AccountSecret
   }

@@ -118,6 +118,10 @@ register mRequestedName = do
           , personHashedSecret = hashedSecret
           , personHashedPassword = Nothing
           , personEncryptedSecret = Just encryptedSecret
+          -- a new account has no password, so the secret it is handed is
+          -- its only way back in: turning that off is offered later, once
+          -- a password exists to take its place
+          , personSecretLoginDisabledAt = Nothing
           , personLoginsCount = 0
           , personBalance = Sats configStartingBalanceSats
           , personFreeSats = Sats configStartingBalanceSats
@@ -205,6 +209,13 @@ login secret = do
       -- as the ban having been lifted
       Just (Entity _ person) | isJust (personBannedAt person) -> do
         let err = "ERROR: login: this account is banned"
+        runLogging $ $(logError) err
+        throwJSON err403 err
+      -- this endpoint is still routed, so without the same refusal V2's
+      -- would be a door with a second, unlocked one beside it: the owner
+      -- turns secret login off and one POST here still lets the secret in
+      Just (Entity _ person) | isJust (personSecretLoginDisabledAt person) -> do
+        let err = "ERROR: login: secret link login is disabled for this account"
         runLogging $ $(logError) err
         throwJSON err403 err
       Just (Entity personKey person) -> do

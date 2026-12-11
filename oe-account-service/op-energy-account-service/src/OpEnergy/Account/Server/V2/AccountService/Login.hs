@@ -39,6 +39,7 @@ import           OpEnergy.Account.Server.V1.Person
 import           OpEnergy.Error
                  ( eitherThrowJSON, runExceptPrefixT
                  , CallstackError, authenticationFailure, accountBanned
+                 , secretLoginDisabled
                  )
 import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
@@ -75,6 +76,11 @@ login secret =
   -- said plainly rather than as an authentication failure: the secret is
   -- the right one, and its owner is owed the reason they cannot come back
   when (isJust (personBannedAt person)) $ throwE accountBanned
+  -- the secret is this account's, and still the one on record, but its
+  -- owner has asked that it stop being a way in. Said plainly for the same
+  -- reason the ban is: the holder is owed the reason, and the reason here
+  -- names the way in that does still work
+  when (isJust (personSecretLoginDisabledAt person)) $ throwE secretLoginDisabled
   -- raised by the statement, which reads it back, and not by writing a
   -- number worked out beforehand: a ban raises the same counter to revoke
   -- the tokens an account holds ('V2.AdminAPI.BanUser'), and a write of
@@ -82,7 +88,7 @@ login secret =
   -- back where the ban moved it from -- so a token issued here would
   -- match again if the ban were ever lifted
   -- raised only while the account is still unbanned, and read back in
-  -- the same transaction. The check above happens a moment before this,
+  -- the same transaction. The ban check above happens a moment before this,
   -- and a ban raises the same counter to revoke the tokens an account
   -- holds: without the condition, a ban committing in between would be
   -- followed by this increment and the token would carry the count the

@@ -83,6 +83,7 @@ Person
   freeSats Sats default=0 -- how much of 'balance' was given rather than paid in. Free sats can be staked, but never withdrawn, so a withdrawal may only spend 'balance' - 'freeSats'. Always <= balance
   giftWonSats Sats default=0 -- how much of 'balance' was won while staking the gift. Real sats, which the gift produced, so they can be withdrawn, but only once the withdrawal limits are cleared: they are the way free sats turn into money. 'freeSats' + 'giftWonSats' is always <= balance
   bannedAt POSIXTime Maybe -- when this account was banned, Nothing while it is not. A ban is permanent: it is cleared by hand in psql or not at all
+  secretLoginDisabledAt POSIXTime Maybe -- when this account's AccountSecret stopped being accepted as a way in, Nothing while it is still accepted. Only an account, which has set a password, may set this, as otherwise it would have no way in at all and these accounts have no recovery. Rows written before this field existed are NULL, ie the secret still admits them, which is what it did
   -- metadata
   creationTime POSIXTime
   lastSeenTime POSIXTime -- timestamp of the last seen time. By default the same as creationTime
@@ -173,6 +174,7 @@ modelApiPerson v = Person
   , personDisplayName = AccountAPI.displayName v
   , personRole = User -- API-level Person does not carry a role
   , personBannedAt = Nothing -- nor whether it is banned
+  , personSecretLoginDisabledAt = Nothing -- nor whether its secret is still accepted
   , personBalance = Sats 0 -- API-level Person does not carry balance
   , personFreeSats = Sats 0 -- nor how much of it was given
   , personGiftWonSats = Sats 0 -- nor how much of it the gift won

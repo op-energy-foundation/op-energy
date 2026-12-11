@@ -9,10 +9,13 @@ module OpEnergy.Account.Server.V2.AccountService.RegenerateSecret
   , regenerateSecret
   ) where
 
+import           Control.Monad (when)
+import           Control.Monad.Trans.Except (throwE)
 import           Control.Monad.Trans.Reader (ask)
 import           Control.Monad.IO.Class (liftIO)
 import           Control.Monad.Logger(logError)
 import           Control.Monad.Trans (lift)
+import           Data.Maybe (isJust)
 import           Data.Time.Clock(getCurrentTime)
 import           Data.Time.Clock.POSIX(utcTimeToPOSIXSeconds)
 
@@ -33,7 +36,7 @@ import           OpEnergy.Account.Server.V1.Person
 
 import           OpEnergy.Error
                  ( eitherThrowJSON, runExceptPrefixT
-                 , CallstackError, accountNotFound
+                 , CallstackError, accountNotFound, secretLoginDisabled
                  )
 import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
@@ -62,8 +65,13 @@ regenerateSecret token =
                          }
        , accountDBPool = pool
        } <- lift ask
-  (Entity personKey _) <- exceptTMaybeT accountNotFound
+  (Entity personKey person) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
+  -- a rotation while the secret is refused would hand its owner a
+  -- credential that opens nothing, which is the state 'V2.getSecret'
+  -- already refuses to show. 'V2.enableSecretLogin' is the way back, and
+  -- it rotates in the same write that makes the secret a way in again
+  when (isJust (personSecretLoginDisabledAt person)) $ throwE secretLoginDisabled
   secret <- liftIO $! API.generateAccountSecret configSalt
   encryptedSecret <- liftIO
     $! encryptSecret configAccountTokenEncryptionPrivateKey secret
