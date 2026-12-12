@@ -47,6 +47,25 @@ import           OpEnergy.Error
 import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 
 
+-- | the cost every password is hashed at, and the algorithm it is hashed
+-- with.
+--
+-- Spelled out rather than taken from 'BCrypt.fastBcryptHashingPolicy',
+-- which this used to use. That policy hashes at cost 4, around a hundred
+-- passwords a second on one core, so a stolen copy of the person table
+-- could be worked through offline. Each step of the cost doubles the work,
+-- so 10 is 64 times dearer: about a tenth of a second here and in the
+-- password login, and 64 times the machine for whoever is guessing.
+--
+-- The cost is written into the hash, so this is not a migration: every
+-- password already stored keeps verifying at the cost it was hashed at,
+-- and only a password set or changed from here on is hashed at this one.
+passwordHashingPolicy :: BCrypt.HashingPolicy
+passwordHashingPolicy = BCrypt.HashingPolicy
+  { BCrypt.preferredHashCost = 10
+  , BCrypt.preferredHashAlgorithm = "$2b$"
+  }
+
 -- | V2 set password endpoint
 setPasswordHandler
   :: API.AccountToken
@@ -72,7 +91,7 @@ setPassword token (SetPasswordRequest (Password rawPw)) =
     $ mgetPersonByAccountToken token
   hashed <- exceptTMaybeT (unspecified "failed to hash the password")
     $ liftIO $! BCrypt.hashPasswordUsingPolicy
-      BCrypt.fastBcryptHashingPolicy
+      passwordHashingPolicy
       (Text.encodeUtf8 rawPw)
   -- the generation is raised in the same statement as the password, so
   -- there is no moment where the new password is in force and the tokens
