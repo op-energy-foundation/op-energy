@@ -82,7 +82,11 @@ data Config = Config
     -- on internal balance endpoints. Must match the value configured into
     -- any caller (e.g. oe-offer-service).
   , configStartingBalanceSats :: Word64
-    -- ^ sandbox wallet balance assigned to newly registered accounts
+    -- ^ sandbox wallet balance assigned to newly registered accounts. It is
+    -- credited as free sats: they can be staked but never sent out, and they
+    -- are the grant 'configWithdrawalFreeSatsPlaythrough' is measured
+    -- against, so an account has to stake that multiple of them before any
+    -- of what they won may leave
   , configWalletBackend :: WalletMode
     -- ^ which wallet the service talks to: "mock" keeps invoices and
     -- payments in this service's own database, "lnbits" talks to an LNBits
@@ -254,7 +258,14 @@ defaultConfig = Config
   , configAverageBlockDiscoverSecs = 600
   , configBlockSpanDefaultSize = verifyPositive 24
   , configInternalServiceSharedSecret = error "defaultConfig: you are missing INTERNAL_SERVICE_SHARED_SECRET from config. Generate with \"dd if=/dev/urandom bs=1 count=32 2>/dev/null | base64 -w 0\" command"
-  , configStartingBalanceSats = 300000
+  -- a hundredth of what it was, which is what the offer service's pot
+  -- becomes in the change this belongs with: three pots at 1,000 sats,
+  -- where 300,000 was three pots at 100,000. The playthrough of 3 below
+  -- turns it into 9,000 sats of staking before anything won with it may be
+  -- sent out, and that figure is written into each account's ledger as it
+  -- registers -- an account granted the old 300,000 is held to 900,000
+  -- forever, which is why this moves before the pot rather than after it
+  , configStartingBalanceSats = 3000
   , configWalletBackend = WalletModeMock
   , configWalletMinInvoiceSats = Sats 1
   , configWalletMaxInvoiceSats = Sats 10000000
