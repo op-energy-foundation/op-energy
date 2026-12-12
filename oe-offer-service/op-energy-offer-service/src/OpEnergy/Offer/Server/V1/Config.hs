@@ -149,12 +149,20 @@ instance FromJSON Config where
     )
 
 -- | the given config, unless its platform fee leaves nothing to pay out:
--- the pot of every contract is 'C.totalPotSats', so a fee, which is not
--- smaller than the pot, would let the service start and then keep every
--- settleable contract live forever, as its settlement can not cover the
--- fee.
+-- a contract posted from here on has a pot of 'C.totalPotSats', so a fee,
+-- which is not smaller than that, would let the service start and then keep
+-- every such contract live forever, as its settlement can not cover the fee.
 --
--- Example: PLATFORM_FEE_SATS of 100000 fails with the pot of 100000 sats.
+-- The bound is read from the constant alone: no contract is looked at. A
+-- contract written before the figure last moved keeps the pot its own
+-- stakes make, which settlement adds up rather than reading from here.
+-- Every change to the pot so far has lowered it, so each pot is smaller
+-- than the one before it and a fee, which passes here, is below every older
+-- pot as well. Were the pot ever raised, that would stop holding: a fee
+-- under the new bound could then exceed the pot of a contract still live
+-- from before it.
+--
+-- Example: PLATFORM_FEE_SATS of 1000 fails with the pot of 1000 sats.
 verifyFees :: MonadFail m => Config -> m Config
 verifyFees config = do
   when (unSats (configPlatformFeeSats config) >= C.totalPotSats) $ fail
