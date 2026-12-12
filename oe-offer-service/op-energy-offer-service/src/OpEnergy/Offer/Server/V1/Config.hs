@@ -165,7 +165,7 @@ instance FromJSON Config where
 -- settleable contract live forever, as its settlement can not cover the
 -- fee.
 --
--- Example: PLATFORM_FEE_SATS of 100000 fails with the pot of 100000 sats.
+-- Example: PLATFORM_FEE_SATS of 1000 fails with the pot of 1000 sats.
 verifyFees :: MonadFail m => Config -> m Config
 verifyFees config = do
   when (configPlatformFeeSats config >= C.totalPotSats) $ fail
