@@ -82,7 +82,10 @@ data Config = Config
     -- on internal balance endpoints. Must match the value configured into
     -- any caller (e.g. oe-offer-service).
   , configStartingBalanceSats :: Word64
-    -- ^ sandbox wallet balance assigned to newly registered accounts
+    -- ^ sandbox wallet balance assigned to newly registered accounts. On
+    -- this branch it is an ordinary balance: it can be staked and it can be
+    -- sent out, so the figure is the most an account can be handed without
+    -- paying anything in
   , configWalletBackend :: WalletMode
     -- ^ which wallet the service talks to: "mock" keeps invoices and
     -- payments in this service's own database, "lnbits" talks to an LNBits
@@ -228,7 +231,12 @@ defaultConfig = Config
   , configAverageBlockDiscoverSecs = 600
   , configBlockSpanDefaultSize = verifyPositive 24
   , configInternalServiceSharedSecret = error "defaultConfig: you are missing INTERNAL_SERVICE_SHARED_SECRET from config. Generate with \"dd if=/dev/urandom bs=1 count=32 2>/dev/null | base64 -w 0\" command"
-  , configStartingBalanceSats = 300000
+  -- a hundredth of what it was, which is what the offer service's pot
+  -- becomes in the change this belongs with: three pots at 1,000 sats,
+  -- where 300,000 was three pots at 100,000. Every sat of it is withdrawable
+  -- here, as this branch has one pocket rather than three, so the figure is
+  -- also what a registration is worth to someone collecting them
+  , configStartingBalanceSats = 3000
   , configWalletBackend = WalletModeMock
   , configWalletMinInvoiceSats = Sats 1
   , configWalletMaxInvoiceSats = Sats 10000000
