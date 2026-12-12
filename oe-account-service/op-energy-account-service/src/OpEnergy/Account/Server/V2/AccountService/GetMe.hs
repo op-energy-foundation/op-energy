@@ -49,7 +49,9 @@ getMe token =
   (Entity _ person) <- exceptTMaybeT accountNotFound
     $ mgetPersonByAccountToken token
   return $! AccountInfo
-    (personDisplayName person)
-    (isJust (personHashedPassword person))
-    (personBalance person)
-    (personRole person)
+    { displayName = personDisplayName person
+    , hasPassword = isJust (personHashedPassword person)
+    , secretLoginDisabled = isJust (personSecretLoginDisabledAt person)
+    , balance = personBalance person
+    , role = personRole person
+    }

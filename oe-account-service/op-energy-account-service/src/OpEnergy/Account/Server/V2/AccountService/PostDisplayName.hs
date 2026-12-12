@@ -72,5 +72,10 @@ postDisplayName token newName =
       [ PersonDisplayName =. newName
       , PersonLastUpdated =. now
       ]
-  return $! AccountInfo newName (isJust (personHashedPassword person))
-    (personBalance person) (personRole person)
+  return $! AccountInfo
+    { displayName = newName
+    , hasPassword = isJust (personHashedPassword person)
+    , secretLoginDisabled = isJust (personSecretLoginDisabledAt person)
+    , balance = personBalance person
+    , role = personRole person
+    }

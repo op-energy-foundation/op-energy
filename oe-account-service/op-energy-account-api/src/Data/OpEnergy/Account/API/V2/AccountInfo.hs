@@ -29,18 +29,27 @@ import           Data.OpEnergy.Account.API.V2.PersonRole
 -- | result of the 'me' API call — identity, spendable balance and what the
 -- account is allowed to do
 data AccountInfo = AccountInfo
-  { displayName :: DisplayName
-  , hasPassword :: Bool
-  , balance     :: Sats
-  , role        :: PersonRole
+  { displayName         :: DisplayName
+  , hasPassword         :: Bool
+  , secretLoginDisabled :: Bool
+    -- ^ whether this account has turned its secret off as a way in. The UI
+    -- reads it to say which credentials are live and to offer the switch
+    -- back, and the service refuses the secret whatever the UI does
+  , balance             :: Sats
+  , role                :: PersonRole
     -- ^ what this account may do beyond acting for itself. The UI shows the
     -- moderator controls by it; the service enforces it regardless
   }
   deriving (Show, Generic, Typeable)
 
 defaultAccountInfo :: AccountInfo
-defaultAccountInfo =
-  AccountInfo defaultDisplayName False defaultSats defaultPersonRole
+defaultAccountInfo = AccountInfo
+  { displayName = defaultDisplayName
+  , hasPassword = False
+  , secretLoginDisabled = False
+  , balance = defaultSats
+  , role = defaultPersonRole
+  }
 
 instance ToJSON AccountInfo
 instance FromJSON AccountInfo

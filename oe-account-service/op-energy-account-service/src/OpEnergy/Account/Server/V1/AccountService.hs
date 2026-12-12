@@ -4,10 +4,10 @@
  - Implementation details are defined in op-energy/README.md
  -
  - TODO: we may consider:
- - 1. using some random value of say [ 0; 10000] as default value for loginsCount instead of 0;
- - 2. increasing loginsCount not by 1, but by random value [1;10000].
+ - 1. using some random value of say [ 0; 10000] as default value for tokenGeneration instead of 0;
+ - 2. increasing tokenGeneration not by 1, but by random value [1;10000].
  - This way we can increase an entropy in case of worries of lacking of randomness in token. This will reduce the time
- - to overflow the loginsCount accumulator, but it is expected to happen at some point anyway...
+ - to overflow the tokenGeneration accumulator, but it is expected to happen at some point anyway...
  -}
 {-# LANGUAGE TemplateHaskell          #-}
 {-# LANGUAGE OverloadedStrings          #-}
@@ -17,6 +17,7 @@ module OpEnergy.Account.Server.V1.AccountService
   , postDisplayName
   , loadDBState
   , mgetPersonByAccountToken -- supposed that another services will use this function to authenticate user
+  , encryptAccountToken
   , mgetPersonByHashedSecret
   , mgetPersonByDisplayName
   ) where
@@ -86,7 +87,6 @@ register mRequestedName = do
        , accountDBPool = pool
        , metrics = MetricsState { accountRegister = accountRegister
                                 , accountInsert = accountInsert
-                                , accountTokenEncrypt = accountTokenEncrypt
                                 }
        } <- ask
   P.observeDuration accountRegister $ do
@@ -116,7 +116,15 @@ register mRequestedName = do
           , personHashedSecret = hashedSecret
           , personHashedPassword = Nothing
           , personEncryptedSecret = Just encryptedSecret
+          -- a new account has no password, so the secret it is handed is
+          -- its only way back in: turning that off is offered later, once
+          -- a password exists to take its place
+          , personSecretLoginDisabledAt = Nothing
           , personLoginsCount = 0
+          -- the first token this account is handed carries 0; a ban or a
+          -- password raises it and every token out there stops being
+          -- accepted
+          , personTokenGeneration = 0
           , personBalance = Sats configStartingBalanceSats
           }
     -- insert record into DB, with the balance it starts with as the first
@@ -156,10 +164,12 @@ register mRequestedName = do
         }
       return key
     -- if we are here then uuid and secret are unique
-    token <- liftIO $ P.observeDuration accountTokenEncrypt $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey $! LBS.toStrict $! Aeson.encode (uuid, (0:: Word64) {- logins count is 0 for a new user -}) {- payload is of type (UUID Person, Word64) -}
+    -- a new account's first token is issued under generation 0, which is
+    -- what 'personTokenGeneration' above starts it at
+    accountToken <- encryptAccountToken (modelApiUUIDPerson uuid) 0
     return $! RegisterResult
       { accountSecret = secret
-      , accountToken = API.verifyAccountToken $! Text.decodeUtf8 token
+      , accountToken = accountToken
       , personUUID = uuid
       , displayName = chosenName
       }
@@ -169,11 +179,9 @@ register mRequestedName = do
 login :: API.AccountSecret -> AppM API.AccountToken
 login secret = do
   State{ config = Config { configSalt = configSalt
-                         , configAccountTokenEncryptionPrivateKey = configAccountTokenEncryptionPrivateKey
                          }
        , accountDBPool = pool
        , metrics = MetricsState { accountLogin = accountLogin
-                                , accountTokenEncrypt = accountTokenEncrypt
                                 , accountUpdateLoginsCount = accountUpdateLoginsCount
                                 }
        } <- ask
@@ -195,49 +203,82 @@ login secret = do
         let err = "ERROR: login: this account is banned"
         runLogging $ $(logError) err
         throwJSON err403 err
+      -- this endpoint is still routed, so without the same refusal V2's
+      -- would be a door with a second, unlocked one beside it: the owner
+      -- turns secret login off and one POST here still lets the secret in
+      Just (Entity _ person) | isJust (personSecretLoginDisabledAt person) -> do
+        let err = "ERROR: login: secret link login is disabled for this account"
+        runLogging $ $(logError) err
+        throwJSON err403 err
       Just (Entity personKey person) -> do
-        -- raised by the statement, which reads it back, and not by
-        -- writing a number this call worked out beforehand: a ban raises
-        -- the same counter to revoke the tokens an account holds
-        -- ('V2.AdminAPI.BanUser'), and a write of "the value I read plus
-        -- one" lands on top of it, putting the counter back to where the
-        -- ban had moved it from -- so a token issued here would match
-        -- again if the ban were ever lifted
-        -- the counter is raised only while the account is still unbanned,
-        -- and the row is read back in the same transaction. A ban raises
-        -- the same counter to revoke the tokens an account holds, and it
-        -- reads bannedAt a moment before this: without the condition, a
-        -- ban committing in between would be followed by this increment
-        -- and the token would carry the count the row then holds -- so it
-        -- would match again if the ban were ever lifted by hand. Either
-        -- this wins and the ban's own increment leaves the token dead, or
-        -- the ban wins and nothing is issued
+        -- the logins count is raised as a statistic only: what a token
+        -- carries is the generation, which this does not touch, so signing
+        -- in here leaves every other device signed in.
+        --
+        -- Still conditional on the account being unbanned, and that condition is
+        -- what makes the generation read below trustworthy: the statement takes
+        -- the row's lock, so no ban can commit between it and the read. A ban
+        -- raises the generation to revoke the tokens an account holds
+        -- ('V2.AdminAPI.BanUser') and the checks above happen a moment before
+        -- this. Either the ban is already committed, the condition matches no row
+        -- and nothing is issued, or it commits afterwards and its raise leaves
+        -- the token this issues dead. Without the condition the read would simply
+        -- pick up the generation the ban had just committed, and the token would
+        -- carry a live number
         notificationUUID <- liftIO generateRandomUUID
         nowUTC <- liftIO getCurrentTime
         let now = utcTimeToPOSIXSeconds nowUTC
-        mcounted <- liftIO $! P.observeDuration accountUpdateLoginsCount
+        -- as 'V2.login': everything the lookup established rides in this
+        -- statement's predicate, because all of it was read a moment
+        -- before and any of it can have changed since -- the ban, the
+        -- disable, and the secret itself, which a rotation replaces
+        -- precisely so that the old one stops opening the account. On no
+        -- match the row says which it was
+        egeneration <- liftIO $! P.observeDuration accountUpdateLoginsCount
           $ flip runSqlPersistMPool pool $ do
             raised <- updateWhereCount
               [ PersonId ==. personKey
               , PersonBannedAt ==. Nothing
+              , PersonSecretLoginDisabledAt ==. Nothing
+              , PersonHashedSecret ==. hashedSecret
               ]
               [ PersonLoginsCount +=. 1 ]
-            if raised /= 1 then return Nothing else do
-              -- this route accepts a secret as readily as the V2 one, so
-              -- it announces a login as readily: a notification, which
-              -- only one of them writes, leaves the other a way to sign
-              -- in unannounced
-              insertSecretLinkSignInTx personKey notificationUUID now
-              mrow <- get personKey
-              return $! fmap personLoginsCount mrow
-        loginsCount <- case mcounted of
-          Just counted -> return counted
-          Nothing -> do
-            let err = "ERROR: login: this account is banned"
+            if raised /= 1
+              then do
+                mrow <- get personKey
+                return $! Left $! case mrow of
+                  Just row | isJust (personSecretLoginDisabledAt row) ->
+                    ( err403
+                    , "ERROR: login: secret link login is disabled for this account"
+                    )
+                  -- a rotated secret is not this account's any more, so it
+                  -- gets the answer a wrong secret has always had
+                  Just row | personHashedSecret row /= hashedSecret ->
+                    ( err400
+                    , "ERROR: login: failed to find user account with given secret"
+                    )
+                  _ -> (err403, "ERROR: login: this account is banned")
+              else do
+                -- this route accepts a secret as readily as the V2 one, so
+                -- it announces a login as readily: a notification, which
+                -- only one of them writes, leaves the other a way to sign
+                -- in unannounced
+                insertSecretLinkSignInTx personKey notificationUUID now
+                mrow <- get personKey
+                return $! maybe
+                  ( Left
+                    ( err400
+                    , "ERROR: login: failed to find user account with given secret"
+                    )
+                  )
+                  (Right . personTokenGeneration)
+                  mrow
+        generation <- case egeneration of
+          Right found -> return found
+          Left (status, err) -> do
             runLogging $ $(logError) err
-            throwJSON err403 err
-        token <- liftIO $ P.observeDuration accountTokenEncrypt $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey $! LBS.toStrict $! Aeson.encode (personUuid person, loginsCount)
-        return $! API.verifyAccountToken $! Text.decodeUtf8 token
+            throwJSON status err
+        encryptAccountToken (personUuid person) generation
 
 -- | 2 * O(ln n): lookup + update. This function returns Nothing if there is no Person exist in DB with given hashed secret. Otherwise, it will update LastSeenTime to the current UTC time and returns (Entity Person)
 mgetPersonByHashedSecret
@@ -286,6 +327,33 @@ mgetPersonByDisplayName displayName = do
 
 -- | 2 * O(ln n): lookup + update. This function returns Nothing if there is no Person exist in DB with given AccountToken, or if that Person is banned. Otherwise, it will update LastSeenTime to the current UTC time and returns (Entity Person)
 -- this function is expected to be used by other services in order to authenticate user
+-- | encrypts an account token for the given account and token generation.
+--
+-- The counterpart of 'mgetPersonByAccountToken', which decrypts the same
+-- pair: a token is an account's UUID and the generation it was issued
+-- under, and it is accepted only while the row still holds that
+-- generation. Here rather than in each caller so that the payload has one
+-- definition, and because V1 must not import V2 while 'register' and
+-- 'login' are V1 callers of it.
+--
+-- Example: @encryptAccountToken (personUuid person) generation@
+encryptAccountToken
+  :: (MonadIO m, MonadMonitor m)
+  => UUID Person
+  -> Word64
+  -> AppT m API.AccountToken
+encryptAccountToken uuid generation = do
+  State{ config = Config { configAccountTokenEncryptionPrivateKey =
+                             configAccountTokenEncryptionPrivateKey
+                         }
+       , metrics = MetricsState { accountTokenEncrypt = accountTokenEncrypt
+                                }
+       } <- ask
+  token <- liftIO $! P.observeDuration accountTokenEncrypt
+    $! ClientSession.encryptIO configAccountTokenEncryptionPrivateKey
+    $! LBS.toStrict $! Aeson.encode (uuid, generation)
+  return $! API.verifyAccountToken $! Text.decodeUtf8 token
+
 mgetPersonByAccountToken :: (MonadIO m, MonadMonitor m) => API.AccountToken-> AppT m (Maybe (Entity Person))
 mgetPersonByAccountToken token = do
   State{ config = Config { configAccountTokenEncryptionPrivateKey = configAccountTokenEncryptionPrivateKey
@@ -307,7 +375,7 @@ mgetPersonByAccountToken token = do
           return mtuple
     case mtuple of
       Nothing-> return Nothing
-      Just (uuid, loginsCount) -> do
+      Just (uuid, generation) -> do
         nowUTC <- liftIO getCurrentTime
         let now = utcTimeToPOSIXSeconds nowUTC
         P.observeDuration accountDBLookup $ liftIO $! flip runSqlPersistMPool pool $ do
@@ -316,7 +384,7 @@ mgetPersonByAccountToken token = do
           -- service, which asks this one -- refuses it from here on
           mperson <- selectFirst
             [ PersonUuid ==. uuid
-            , PersonLoginsCount ==. loginsCount
+            , PersonTokenGeneration ==. generation
             , PersonBannedAt ==. Nothing
             ] []
           case mperson of

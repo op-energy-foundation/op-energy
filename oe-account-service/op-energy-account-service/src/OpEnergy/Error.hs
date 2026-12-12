@@ -34,6 +34,9 @@ module OpEnergy.Error
   , blockHeightShouldBeInFuture
   , calculatedGuessesCountNotFound
   , secretNotRecoverable
+  , secretLoginDisabled
+  , secretLoginNotDisabled
+  , secretRotatedConcurrently
   , insufficientBalance
   , invalidServiceSecret
 
@@ -83,6 +86,9 @@ data BadRequestError
   | BlockHeightShouldBeInFuture
   | CalculatedGuessesCountNotFound
   | SecretNotRecoverable
+  | SecretLoginDisabled
+  | SecretLoginNotDisabled
+  | SecretRotatedConcurrently
   | InsufficientBalance
   | InvalidServiceSecret
   | WalletInvoiceNotFound
@@ -102,6 +108,10 @@ data BadRequestError
 instance Show BadRequestError where
   show CalculatedGuessesCountNotFound = "calculated guesses count not found"
   show SecretNotRecoverable = "account was registered before recoverable secrets; use regenerate"
+  show SecretLoginDisabled = "secret link login is disabled for this account; use the password"
+  show SecretLoginNotDisabled = "secret link login is not disabled for this account"
+  show SecretRotatedConcurrently =
+    "the account secret was replaced by another request in flight"
   show BlockHeightShouldBeInFuture = "strike's block height should be in the future"
   show StrikeMediantimeShouldBeInFuture = "strikeMediantime should be in the future"
   show StrikeNotFound = "strike not found"
@@ -239,6 +249,19 @@ calculatedGuessesCountNotFound :: CallstackError
 calculatedGuessesCountNotFound = CallstackError "" $! BadRequest CalculatedGuessesCountNotFound
 secretNotRecoverable :: CallstackError
 secretNotRecoverable = CallstackError "" $! BadRequest SecretNotRecoverable
+secretLoginDisabled :: CallstackError
+secretLoginDisabled = CallstackError "" $! BadRequest SecretLoginDisabled
+secretLoginNotDisabled :: CallstackError
+secretLoginNotDisabled = CallstackError "" $! BadRequest SecretLoginNotDisabled
+
+-- | two rotations of the same secret raced and this one lost
+--
+-- The token is good and the body is well formed: the account is simply not
+-- in the state this call read a moment ago, so it answers 409, beside
+-- 'SecretLoginNotDisabled'.
+secretRotatedConcurrently :: CallstackError
+secretRotatedConcurrently =
+  CallstackError "" $! BadRequest SecretRotatedConcurrently
 insufficientBalance :: CallstackError
 insufficientBalance = CallstackError "" $! BadRequest InsufficientBalance
 invalidServiceSecret :: CallstackError
@@ -287,6 +310,15 @@ describeError (CallstackError callstack err) =
   callstack <> ": " <> snd (errorToServerError err)
 
 -- | 429, which servant does not name
+-- | 409, which servant does not name
+conflict :: ServerError
+conflict = ServerError
+  { errHTTPCode = 409
+  , errReasonPhrase = "Conflict"
+  , errBody = ""
+  , errHeaders = []
+  }
+
 tooManyRequests :: ServerError
 tooManyRequests = ServerError
   { errHTTPCode = 429
@@ -304,6 +336,19 @@ errorToServerError (BadRequest AccountBanned) = (err403, tshow AccountBanned)
 -- the request is well formed and the token is good: what is refused is
 -- this account doing it, so it is forbidden rather than a bad request
 errorToServerError (BadRequest NotAModerator) = (err403, tshow NotAModerator)
+-- the secret is this account's own and the request is well formed: what is
+-- refused is that credential being a way in at all, which is the account's
+-- state rather than a fault in the request, and V1's login answers the same
+-- refusal as forbidden
+errorToServerError (BadRequest SecretLoginDisabled) =
+  (err403, tshow SecretLoginDisabled)
+-- the token is good and the body is well formed: the secret is already a
+-- way in, so what is asked for is the state the row already holds. Neither
+-- a bad request nor a refusal of the caller, which is what 403 says
+errorToServerError (BadRequest SecretLoginNotDisabled) =
+  (conflict, tshow SecretLoginNotDisabled)
+errorToServerError (BadRequest SecretRotatedConcurrently) =
+  (conflict, tshow SecretRotatedConcurrently)
 -- a refusal for asking too often is answered as such, so a client can
 -- tell it apart from a request, which is wrong, and wait rather than
 -- change what it sends
