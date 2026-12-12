@@ -180,7 +180,8 @@ offerDBMigrations =
 -- | Migration 0: add V2 columns to the offer table with defaults, and
 -- let the ORM create the contract table. Existing rows get sensible
 -- defaults (side=BEFORE, blockRate=10, totalContracts=1, matchedCount=0,
--- takerStakeSats = 100000 - makerStakeSats). Status values that moved
+-- takerStakeSats = 100000 - makerStakeSats, the pot those rows were
+-- written under). Status values that moved
 -- to ContractStatus (accepted, confirming, settled) are mapped to
 -- OfferStatus.Filled.
 migration0_addOfferV2ColumnsAndContractTable
@@ -195,9 +196,12 @@ migration0_addOfferV2ColumnsAndContractTable _config = do
   rawExecute "ALTER TABLE offer ADD COLUMN IF NOT EXISTS total_contracts INT8 NOT NULL DEFAULT 1" []
   rawExecute "ALTER TABLE offer ADD COLUMN IF NOT EXISTS matched_count INT8 NOT NULL DEFAULT 0" []
   rawExecute "ALTER TABLE offer ADD COLUMN IF NOT EXISTS created_at_block INT8 NOT NULL DEFAULT 0" []
-  -- set takerStakeSats = totalPot - makerStakeSats, clamped to [1, totalPot-1]
+  -- set takerStakeSats = pot - makerStakeSats, clamped to [1, pot-1]. The
+  -- pot is spelled out rather than read from 'C.totalPotSats': these rows
+  -- were written under the 100,000 sat pot and keep it, whatever the pot
+  -- of a contract written later is
   rawExecute "UPDATE offer SET taker_stake_sats = GREATEST(1, 100000 - LEAST(maker_stake_sats, 99999))" []
-  -- clamp any out-of-range maker stakes to [1, 99999]
+  -- clamp any out-of-range maker stakes to [1, 99999], that pot's own bound
   rawExecute "UPDATE offer SET maker_stake_sats = LEAST(GREATEST(maker_stake_sats, 1), 99999)" []
   -- map old statuses that now belong to ContractStatus
   rawExecute "UPDATE offer SET status = 'filled' WHERE status IN ('accepted', 'confirming', 'settled')" []
