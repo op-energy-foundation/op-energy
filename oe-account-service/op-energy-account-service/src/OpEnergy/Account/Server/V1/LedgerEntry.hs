@@ -25,10 +25,11 @@ module OpEnergy.Account.Server.V1.LedgerEntry
   where
 
 import           Control.Monad (unless, when)
-import           Control.Monad.IO.Class (MonadIO)
+import           Control.Monad.Logger (NoLoggingT)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (runExceptT, throwE)
 import           Control.Monad.Trans.Reader (ReaderT)
+import           Control.Monad.Trans.Resource (ResourceT)
 import           Data.Int (Int64)
 import           Data.Text (Text)
 import           Data.Time.Clock.POSIX (POSIXTime)
@@ -112,14 +113,14 @@ instance PersistFieldSql LedgerDirection where
 --
 -- > adjustBalanceTx key Debit (Sats 5000) Stake (Just "offer:42") now
 adjustBalanceTx
-  :: MonadIO m
-  => PersonId
+  :: PersonId
   -> LedgerDirection
   -> Sats
   -> LedgerReason
   -> Maybe Text
   -> POSIXTime
-  -> ReaderT SqlBackend m (Either CallstackError Sats)
+  -> (ReaderT SqlBackend (NoLoggingT (ResourceT IO)))
+       (Either CallstackError Sats)
 adjustBalanceTx key direction amountSats reason reference now = runExceptT $ do
   unless (reasonDescribes direction reason) $ throwE ledgerReasonMismatch
   -- Sats counts up to 2^64-1, while the column holding it is an Int64, so

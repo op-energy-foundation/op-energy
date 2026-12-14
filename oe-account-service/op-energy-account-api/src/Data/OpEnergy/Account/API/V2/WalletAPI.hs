@@ -33,8 +33,11 @@ import           Data.OpEnergy.Account.API.V2.PayInvoiceResult
                  ( PayInvoiceResult
                  )
 import           Data.OpEnergy.Account.API.V2.WalletInfo (WalletInfo)
-import           Data.OpEnergy.Account.API.V2.WalletTransactionsResult
-                 ( WalletTransactionsResult
+import           Data.OpEnergy.Account.API.V2.PagingResult
+                 ( PagingResult
+                 )
+import           Data.OpEnergy.Account.API.V2.WalletTransaction
+                 ( WalletTransaction
                  )
 
 -- | the account token header every wallet endpoint requires
@@ -82,7 +85,7 @@ type WalletTransactionsAPI
        (Natural Int)
     :> Description "Returns the history of the authenticated account's \
                    \balance, newest first."
-    :> Get '[JSON] WalletTransactionsResult
+    :> Get '[JSON] (PagingResult WalletTransaction)
 
 -- | everything served under /api/v2/account/wallet
 type WalletAPI

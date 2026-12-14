@@ -18,6 +18,7 @@ import qualified Control.Concurrent.STM.TVar as TVar
 import qualified Control.Exception.Safe as E
 import           Control.Exception (evaluate)
 import           Data.Text (Text)
+import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.ByteString.Lazy as BS
 import           Data.Word (Word64)
@@ -27,6 +28,7 @@ import qualified Network.WebSockets as WS
 import           Servant.Client (BaseUrl(..))
 
 import           Data.OpEnergy.API.V1.Block (BlockHeight, BlockHeader(..))
+import           Data.OpEnergy.API.V1.Positive (fromPositive)
 import           Data.OpEnergy.API.V1.WebSocketService.Message
                  ( Message(..)
                  , WebsocketRequest(..)
@@ -44,27 +46,31 @@ import           OpEnergy.Offer.Server.V1.Class
 import           OpEnergy.Offer.Server.V1.Config (Config(..))
 import           OpEnergy.Offer.Server.V1.LiveEvent (broadcast)
 import           OpEnergy.Offer.Server.V1.WebSocketService (publishLiveEvent)
-import           OpEnergy.Error (CallstackError, blockspanRequestFailed)
-
--- | delay between attempts to (re)connect to the blockspan websocket
-reconnectDelayMicroseconds :: Int
-reconnectDelayMicroseconds = 5 * 1000000
+import           OpEnergy.Error
+                 ( CallstackError
+                 , blockspanRequestFailed
+                 , eitherException
+                 )
 
 -- | Follows the chain tip announced by blockspan service's websocket and
 -- stores it in 'currentUnconfirmedTip'. Any failure of the connection is
 -- logged and the connection is re-established after
--- 'reconnectDelayMicroseconds', so this function never returns and never
--- throws a synchronous exception. 'currentUnconfirmedTip' is 'Nothing'
+-- 'configBlockspanReconnectDelaySecs', so this function never returns and
+-- never throws a synchronous exception. 'currentUnconfirmedTip' is 'Nothing'
 -- until the first tip arrives and again whenever the connection is closed,
 -- as a tip, which is not followed anymore, only gets older while the chain
 -- moves on.
 runBlockspanTipClient :: MonadIO m => AppT m ()
 runBlockspanTipClient = do
-  state@State{ config = Config{ configBlockspanWebsocketURL = burl } } <- ask
+  state@State{ config = Config
+                 { configBlockspanWebsocketURL = burl
+                 , configBlockspanReconnectDelaySecs = delaySecs
+                 }
+             } <- ask
   liftIO $ forever $ do
     runAppT state $ runLogging $ $(logInfo)
       ( "runBlockspanTipClient: connecting to " <> tshow burl )
-    eresult <- E.tryAny $ WS.runClient
+    eresult <- eitherException $ WS.runClient
       (baseUrlHost burl)
       (baseUrlPort burl)
       (baseUrlPath burl)
@@ -79,11 +85,11 @@ runBlockspanTipClient = do
       TVar.writeTVar (currentTipMediantime state) Nothing
     runAppT state $ runLogging $ $(logWarn)
       ( "runBlockspanTipClient: connection to " <> tshow burl
-      <> " is closed (" <> either tshow (const "closed by blockspan service") eresult
+      <> " is closed (" <> either id (const "closed by blockspan service") eresult
       <> "), reconnecting in "
-      <> tshow (reconnectDelayMicroseconds `div` 1000000) <> " seconds"
+      <> tshow (fromPositive delaySecs) <> " seconds"
       )
-    threadDelay reconnectDelayMicroseconds
+    threadDelay (fromPositive delaySecs * 1000000)
 
 -- | requests the current state and then handles every message from
 -- blockspan service until the connection fails
@@ -99,8 +105,13 @@ receiveTipInLoop state conn = do
       ( Aeson.decode (BS.fromStrict (Text.encodeUtf8 tmsg)) :: Maybe Message )
     case emsg of
       Right (Just msg) -> runAppT state $ handleMessage msg
+      -- the message itself is not logged: it is whatever the other end of
+      -- the socket sent, of whatever length, and the log is not the place
+      -- to repeat it back
       _ -> runAppT state $ runLogging $ $(logDebug)
-        ( "receiveTipInLoop: ignoring unexpected message: " <> tmsg )
+        ( "receiveTipInLoop: ignoring a message of "
+        <> tshow (Text.length tmsg)
+        <> " characters, which this service does not expect" )
 
 -- | stores the chain tip from a message of blockspan service and publishes
 -- 'LiveMessageBlockNew' when its height or mediantime has changed. Blockspan

@@ -49,3 +49,17 @@ library
                     , op-energy-account-api
 
     ghc-options:    -O2 -Wall -Werror -Wno-unticked-promoted-constructors -fno-warn-name-shadowing -Wno-orphans
+
+test-suite op-energy-offer-api-test
+    type:           exitcode-stdio-1.0
+    hs-source-dirs: test
+    main-is:        Spec.hs
+    build-depends:    base
+                    , hspec
+                    , op-energy-offer-api
+                    , aeson
+                    , servant
+                    , text
+    ghc-options:    -Wall -Werror
+    default-extensions:       OverloadedStrings
+    default-language: Haskell2010

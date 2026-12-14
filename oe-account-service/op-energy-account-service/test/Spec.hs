@@ -16,6 +16,8 @@ import           Control.Monad.Trans.Except
                  )
 import           Data.Functor.Identity (Identity, runIdentity)
 import           Data.Int (Int64)
+import qualified Data.Aeson as Aeson
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import           Data.Word (Word64)
 import           Database.Persist.Sql (toSqlKey)
@@ -29,7 +31,16 @@ import           Data.OpEnergy.Account.API.V2.PaymentHash
                  ( defaultPaymentHash
                  , unPaymentHash
                  )
+-- the type and its constructor only: the field selectors of a page are
+-- named page and pageSize, and pageOffsetSpec below binds a page of its
+-- own, which they would shadow
+import           Data.OpEnergy.Account.API.V2.PagingResult
+                 ( PagingResult(PagingResult)
+                 )
 import           Data.OpEnergy.Account.API.V2.WalletMode (WalletMode(..))
+import           Data.OpEnergy.Account.API.V2.WalletTransaction
+                 ( WalletTransaction, defaultWalletTransaction
+                 )
 import           OpEnergy.Account.Server.V1.Config
                  ( Config(..), defaultConfig, everifyWalletConfig
                  )
@@ -73,6 +84,7 @@ main = hspec $ do
   describe "everifyWalletConfig" everifyWalletConfigSpec
   describe "hasInvoiceSlot" hasInvoiceSlotSpec
   describe "catchBreakT" catchBreakTSpec
+  describe "PagingResult" pagingResultSpec
 
 -- | the reserve is a share of the amount, rounded up, so a payment, which
 -- has an amount at all, always reserves something for a fee
@@ -532,6 +544,65 @@ catchBreakTSpec = do
     run (catchBreakT $ do
           when True $ breakT (99 :: Int)
           return 0) `shouldBe` Right 99
+
+-- | What one page looks like on the wire.
+--
+-- 'PagingResult' replaced a result type, which the wallet history endpoint
+-- had of its own, so what it serialises to has to stay what that one
+-- serialised to: the same four keys, spelled the same way, carrying the
+-- same values. A client reads them by name, so a key, which is renamed or
+-- lost here, is a page it cannot show.
+pagingResultSpec :: Spec
+pagingResultSpec = do
+  it "carries exactly the four keys a page is read by" $
+    keysOf onePage `shouldBe` Just [ "page", "pageSize", "results", "totalCount" ]
+
+  it "answers which page this is under \"page\"" $
+    valueOf "page" onePage `shouldBe` Just (Aeson.Number 3)
+
+  it "answers how big a page is under \"pageSize\"" $
+    valueOf "pageSize" onePage `shouldBe` Just (Aeson.Number 100)
+
+  it "answers how many records there are under \"totalCount\"" $
+    valueOf "totalCount" onePage `shouldBe` Just (Aeson.Number 250)
+
+  it "answers the records themselves under \"results\", in order" $
+    fmap isArrayOfOne (valueOf "results" onePage) `shouldBe` Just True
+
+  it "reads back what it wrote" $
+    fmap keysOf (roundTrip onePage) `shouldBe` Just (keysOf onePage)
+  where
+    onePage :: PagingResult WalletTransaction
+    onePage = PagingResult [ defaultWalletTransaction ] 3 100 250
+
+    -- the page as the object a client receives, so the keys are the keys
+    -- it reads rather than the names of the fields here
+    asObject :: Aeson.ToJSON a => a -> Maybe (Map.Map T.Text Aeson.Value)
+    asObject a = case Aeson.fromJSON (Aeson.toJSON a) of
+      Aeson.Success object -> Just object
+      Aeson.Error _ -> Nothing
+
+    keysOf :: Aeson.ToJSON a => a -> Maybe [ T.Text ]
+    keysOf = fmap Map.keys . asObject
+
+    valueOf :: Aeson.ToJSON a => T.Text -> a -> Maybe Aeson.Value
+    valueOf key = (>>= Map.lookup key) . asObject
+
+    isArrayOfOne :: Aeson.Value -> Bool
+    isArrayOfOne (Aeson.Array records) = length records == 1
+    isArrayOfOne _ = False
+
+    -- parsed back into a page of the same type, and rendered again: a
+    -- client, which sends a page back, is understood
+    roundTrip :: PagingResult WalletTransaction -> Maybe Aeson.Value
+    roundTrip aPage = case Aeson.fromJSON (Aeson.toJSON aPage) of
+      Aeson.Success parsed -> Just (Aeson.toJSON (asPage parsed))
+      Aeson.Error _ -> Nothing
+
+    -- names the type the page is read back as, without a type annotation
+    -- in the pattern, which this test suite has no extension for
+    asPage :: PagingResult WalletTransaction -> PagingResult WalletTransaction
+    asPage = id
 
 -- | a block of the shape 'catchBreakT' takes, in 'Identity'
 type Block r = ExceptT (Either CallstackError r) Identity r

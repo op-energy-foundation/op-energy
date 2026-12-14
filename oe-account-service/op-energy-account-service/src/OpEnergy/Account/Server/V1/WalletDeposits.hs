@@ -21,7 +21,8 @@ module OpEnergy.Account.Server.V1.WalletDeposits
 
 import           Control.Monad (when)
 import           Control.Monad.IO.Class (MonadIO, liftIO)
-import           Control.Monad.Logger (logError)
+import           Control.Monad.Logger (NoLoggingT, logError)
+import           Control.Monad.Trans.Resource (ResourceT)
 import           Control.Monad.Trans (lift)
 import           Control.Monad.Trans.Except (runExceptT)
 import           Control.Monad.Trans.Reader (ReaderT, ask)
@@ -77,15 +78,15 @@ import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 --
 -- > creditDepositOnceTx personKey paymentHash now
 creditDepositOnceTx
-  :: MonadIO m
-  => PersonId
+  :: PersonId
      -- ^ the account the payment was made to. A hash alone does not name
      -- one row: the hash is unique per account and direction, so two
      -- accounts may each hold a row of the same hash, and crediting by
      -- hash alone could claim the other account's
   -> PaymentHash
   -> POSIXTime
-  -> ReaderT SqlBackend m (Either CallstackError (Maybe Sats))
+  -> (ReaderT SqlBackend (NoLoggingT (ResourceT IO)))
+       (Either CallstackError (Maybe Sats))
 creditDepositOnceTx personKey paymentHash now = runExceptT $ catchBreakT $ do
   -- the row is read before it is claimed and the claim names its id, so
   -- what is credited is the row, which was claimed. Deriving it again

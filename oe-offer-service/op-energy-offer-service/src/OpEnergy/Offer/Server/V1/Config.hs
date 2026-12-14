@@ -121,6 +121,12 @@ data Config = Config
   , configTelegramAPIURL :: BaseUrl
     -- ^ telegram's bot API. Configurable so a test can point the mirror at
     -- a stub rather than at telegram
+  , configBlockspanReconnectDelaySecs :: Positive Int
+    -- ^ how long this service waits before it connects to blockspan
+    -- service's websocket again, after a connection of its own has closed
+  , configWebsocketKeepAlivePingSecs :: Positive Int
+    -- ^ interval of the websocket ping frames, which keep an idle
+    -- connection of a client open through proxies
   }
   deriving Show
 instance FromJSON Config where
@@ -146,6 +152,10 @@ instance FromJSON Config where
           .!= (configTelegramPollTimeoutSecs defaultConfig))
     <*> ((v .:? "TELEGRAM_API_URL"
           .!= (showBaseUrl $ configTelegramAPIURL defaultConfig)) >>= parseBaseUrl)
+    <*> ( v .:? "BLOCKSPAN_RECONNECT_DELAY_SECS"
+          .!= (configBlockspanReconnectDelaySecs defaultConfig))
+    <*> ( v .:? "WEBSOCKET_KEEPALIVE_PING_SECS"
+          .!= (configWebsocketKeepAlivePingSecs defaultConfig))
     )
 
 -- | the given config, unless its platform fee leaves nothing to pay out:
@@ -185,6 +195,8 @@ defaultConfig = Config
   , configTelegramChatId = Nothing
   , configTelegramPollTimeoutSecs = verifyPositive 25
   , configTelegramAPIURL = BaseUrl Https "api.telegram.org" 443 ""
+  , configBlockspanReconnectDelaySecs = verifyPositive 5
+  , configWebsocketKeepAlivePingSecs = verifyPositive 30
   }
 
 -- | parses websocket URL. The websocket client does not support TLS, so

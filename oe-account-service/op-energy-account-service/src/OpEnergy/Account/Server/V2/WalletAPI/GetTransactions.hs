@@ -30,8 +30,8 @@ import           Database.Persist.Sql (fromSqlKey, rawExecute)
 
 import           Data.OpEnergy.API.V1.Natural (Natural)
 import qualified Data.OpEnergy.Account.API.V1.Account as API
-import           Data.OpEnergy.Account.API.V2.WalletTransactionsResult
-                 ( WalletTransactionsResult(..)
+import           Data.OpEnergy.Account.API.V2.PagingResult
+                 ( PagingResult(..)
                  )
 import           Data.OpEnergy.Account.API.V1.Sats (Sats(..))
 import           Data.OpEnergy.Account.API.V2.LedgerReference
@@ -66,7 +66,7 @@ import           OpEnergy.ExceptMaybe(exceptTMaybeT)
 getWalletTransactionsHandler
   :: API.AccountToken
   -> Maybe (Natural Int)
-  -> AppM WalletTransactionsResult
+  -> AppM (PagingResult WalletTransaction.WalletTransaction)
 getWalletTransactionsHandler token mpage =
     let name = "V2.getWalletTransactionsHandler"
     in profile name $ eitherThrowJSON
@@ -82,7 +82,8 @@ getWalletTransactionsHandler token mpage =
 getWalletTransactions
   :: API.AccountToken
   -> Maybe (Natural Int)
-  -> AppM (Either CallstackError WalletTransactionsResult)
+  -> AppM (Either CallstackError
+             (PagingResult WalletTransaction.WalletTransaction))
 getWalletTransactions token mpage =
     let name = "V2.getWalletTransactions"
     in profile name $ runExceptPrefixT name $ do
@@ -106,7 +107,7 @@ getWalletTransactions token mpage =
         , OffsetBy offset
         ]
     return (totalV, entriesV)
-  return $! WalletTransactionsResult
+  return $! PagingResult
     { results = List.map (renderWalletTransaction (configSalt config)) entries
       -- a page, which does not fit the Word32 this reports it in, answers
       -- no rows, and taking it across as it is would wrap it round to a
