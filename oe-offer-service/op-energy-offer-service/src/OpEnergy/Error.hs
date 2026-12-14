@@ -286,7 +286,7 @@ runExceptPrefixT prefix payload = do
     Right
     eret
 
--- | this functions's goal is to handle possible exception into @Either@ type
+-- | this function's goal is to handle possible exception into @Either@ type
 -- in order to wrap side-effectful routine into ExceptT transformer
 -- Example:
 -- @ eitherException $ readFile "/file/not/found" @
