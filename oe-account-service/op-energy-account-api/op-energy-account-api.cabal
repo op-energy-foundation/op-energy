@@ -78,6 +78,8 @@ library
                    , Data.OpEnergy.Account.API.V2.PersonRole
                    , Data.OpEnergy.Account.API.V2.AdminAPI
                    , Data.OpEnergy.Account.API.V2.BanUserResult
+                   , Data.OpEnergy.Account.API.V2.BanUserRequest
+                   , Data.OpEnergy.Account.API.V2.ModerationComment
                    , Data.OpEnergy.Account.API.V2.LedgerReason
                    , Data.OpEnergy.Account.API.V2.LedgerReference
                    , Data.OpEnergy.Account.API.V2.Note

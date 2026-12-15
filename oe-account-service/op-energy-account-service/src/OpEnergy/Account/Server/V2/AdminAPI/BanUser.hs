@@ -38,8 +38,14 @@ import           Servant.API (toQueryParam)
 
 import qualified Data.OpEnergy.Account.API.V1.Account as API
 import           Data.OpEnergy.Account.API.V1.UUID (UUID, unUUID)
+import           Data.OpEnergy.Account.API.V2.BanUserRequest
+                 ( BanUserRequest(..)
+                 )
 import           Data.OpEnergy.Account.API.V2.BanUserResult
                  ( BanUserResult(..)
+                 )
+import           Data.OpEnergy.Account.API.V2.ModerationComment
+                 ( ModerationComment(..)
                  )
 
 import           OpEnergy.Account.Server.V1.Class
@@ -65,19 +71,21 @@ import           OpEnergy.ExceptMaybe (exceptTMaybeT)
 banUserHandler
   :: UUID API.Person
   -> API.AccountToken
+  -> BanUserRequest
   -> AppM BanUserResult
-banUserHandler targetUUID token =
+banUserHandler targetUUID token request =
     let name = "V2.banUserHandler"
     in profile name $ eitherThrowJSON
       ( runLogging . $(logError))
-      $ banUser targetUUID token
+      $ banUser targetUUID token request
 
 -- | business logic for V2 ban
 banUser
   :: UUID API.Person
   -> API.AccountToken
+  -> BanUserRequest
   -> AppM (Either CallstackError BanUserResult)
-banUser targetUUID token =
+banUser targetUUID token request =
     let name = "V2.banUser"
     in profile name $ runExceptPrefixT name $ do
   (Entity _ moderator) <- checkModerator token
@@ -107,15 +115,14 @@ banUser targetUUID token =
     -- in the same transaction as the ban, which is what the log is for: an
     -- account, which is banned with no row saying who banned it, cannot be
     -- answered for afterwards, and a row without the ban would say
-    -- something happened, which did not. The display name goes in the
-    -- details, as it is what a reader of the log recognises an account by
-    -- and it can be changed afterwards
+    -- something happened, which did not
     lift $ recordModerationTx
       (personUuid moderator)
       BanAccount
       AccountTarget
       (uuidText (personUuid target))
       (Just (toQueryParam (personDisplayName target)))
+      (fmap unModerationComment (comment request))
       now
     return target
   return $! BanUserResult

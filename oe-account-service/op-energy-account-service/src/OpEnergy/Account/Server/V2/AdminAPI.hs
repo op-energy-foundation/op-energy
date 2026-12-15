@@ -14,6 +14,9 @@ import qualified Data.OpEnergy.Account.API.V1.Account
 import           Data.OpEnergy.Account.API.V1.UUID
                  ( UUID
                  )
+import           Data.OpEnergy.Account.API.V2.BanUserRequest
+                 ( BanUserRequest
+                 )
 import           Data.OpEnergy.Account.API.V2.BanUserResult
                  ( BanUserResult
                  )
@@ -28,5 +31,8 @@ import qualified OpEnergy.Account.Server.V2.AdminAPI.BanUser
 handlers :: ServerT AdminAPI (AppT Handler)
 handlers
   = ( BanUser.banUserHandler
-      :: UUID API.Person -> API.AccountToken -> AppM BanUserResult
+      :: UUID API.Person
+      -> API.AccountToken
+      -> BanUserRequest
+      -> AppM BanUserResult
     )

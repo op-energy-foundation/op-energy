@@ -81,6 +81,7 @@ ModerationLog
   target ModerationTarget
   targetId Text -- which one, as text: the ids of the things a moderator acts on are not of one type
   details Text Maybe -- anything worth reading later, such as the display name at the time
+  comment Text Maybe -- why the moderator acted, in their own words; see recordModerationTx
   createdAt POSIXTime
   deriving Eq Show Generic
 |]
@@ -102,26 +103,32 @@ instance PersistFieldSql ModerationTarget where
 -- | appends one entry. Runs inside the caller's transaction, so the entry
 -- and the action it records are written together or not at all.
 --
+-- @details@ is what this service observed, @comment@ the moderator's own
+-- words.
+--
 -- Example:
 --
 -- > recordModerationTx moderatorUUID BanAccount AccountTarget uuidText
--- >   (Just displayName) now
+-- >   (Just displayName) (Just "spamming the trade chat") now
 recordModerationTx
   :: MonadIO m
   => API.UUID Person
   -> ModerationAction
   -> ModerationTarget
   -> Text
-  -> Maybe Text
+  -> Maybe Text -- ^ details, which this service fills in
+  -> Maybe Text -- ^ the moderator's own comment, where they gave one
   -> POSIXTime
   -> ReaderT SqlBackend m ()
-recordModerationTx moderatorUUID action target targetId details now = do
+recordModerationTx
+    moderatorUUID action target targetId details comment now = do
   _ <- insert $! ModerationLog
     { moderationLogModeratorUUID = moderatorUUID
     , moderationLogAction = action
     , moderationLogTarget = target
     , moderationLogTargetId = targetId
     , moderationLogDetails = details
+    , moderationLogComment = comment
     , moderationLogCreatedAt = now
     }
   return ()
