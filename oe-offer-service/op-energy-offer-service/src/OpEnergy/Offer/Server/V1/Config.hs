@@ -127,6 +127,10 @@ data Config = Config
   , configWebsocketKeepAlivePingSecs :: Positive Int
     -- ^ interval of the websocket ping frames, which keep an idle
     -- connection of a client open through proxies
+  , configNotifyTimeoutSecs :: Positive Int
+    -- ^ how long one notification to the account service is waited for
+    -- before it is given up on and logged. Above thirty it has no effect:
+    -- the shared manager's own response timeout fires first
   }
   deriving Show
 instance FromJSON Config where
@@ -156,6 +160,8 @@ instance FromJSON Config where
           .!= (configBlockspanReconnectDelaySecs defaultConfig))
     <*> ( v .:? "WEBSOCKET_KEEPALIVE_PING_SECS"
           .!= (configWebsocketKeepAlivePingSecs defaultConfig))
+    <*> ( v .:? "NOTIFY_TIMEOUT_SECS"
+          .!= (configNotifyTimeoutSecs defaultConfig))
     )
 
 -- | the given config, unless its platform fee leaves nothing to pay out:
@@ -197,6 +203,7 @@ defaultConfig = Config
   , configTelegramAPIURL = BaseUrl Https "api.telegram.org" 443 ""
   , configBlockspanReconnectDelaySecs = verifyPositive 5
   , configWebsocketKeepAlivePingSecs = verifyPositive 30
+  , configNotifyTimeoutSecs = verifyPositive 5
   }
 
 -- | parses websocket URL. The websocket client does not support TLS, so

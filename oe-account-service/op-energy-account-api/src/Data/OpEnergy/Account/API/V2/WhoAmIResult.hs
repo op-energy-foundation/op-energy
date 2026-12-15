@@ -34,35 +34,27 @@ data WhoAmIResult = WhoAmIResult
   { personUUID   :: UUID Person
   , displayName  :: DisplayName
   , balance      :: Sats
-  , role         :: PersonRole
-    -- ^ what this account may do beyond acting for itself. Carried here so
-    -- a service, which already resolves a token, learns it without a
-    -- second call
+  , role         :: Maybe PersonRole
+    -- ^ what this account may do beyond acting for itself. A 'Maybe'
+    -- because the two services restart one after the other; a caller reads
+    -- 'Nothing' as granting nothing
   }
   deriving (Show, Generic, Typeable)
 
 defaultWhoAmIResult :: WhoAmIResult
 defaultWhoAmIResult =
-  WhoAmIResult defaultUUID defaultDisplayName (Sats 300000) defaultPersonRole
+  WhoAmIResult defaultUUID defaultDisplayName (Sats 300000)
+    (Just defaultPersonRole)
 
 instance ToJSON WhoAmIResult
--- | written out rather than derived, so that a reply without @role@ still
--- reads.
---
--- The two services are deployed as separate units and are restarted one
--- after the other, so for the moment between them an offer service, which
--- has this field, can be asking an account service, which does not have
--- it yet. Derived, that reply fails to decode and every authenticated
--- request of that moment is refused. Absent, it reads as
--- 'defaultPersonRole', which is the plain account: a moderator seen as
--- one for a second is a control, which does not appear, where the other
--- way round would be a control, which should not have
+-- | written out, so that @role@ being optional is stated here rather than
+-- resting on the generic instance's treatment of a 'Maybe' field
 instance FromJSON WhoAmIResult where
   parseJSON = withObject "WhoAmIResult" $ \v -> WhoAmIResult
     <$> v .: "personUUID"
     <*> v .: "displayName"
     <*> v .: "balance"
-    <*> v .:? "role" .!= defaultPersonRole
+    <*> v .:? "role"
 instance ToSchema WhoAmIResult where
   declareNamedSchema proxy = genericDeclareNamedSchema defaultSchemaOptions proxy
     & mapped.schema.description ?~ "WhoAmIResult schema"

@@ -41,11 +41,14 @@ import           Servant.Client
 import           Servant.Client.Core (responseStatusCode)
 import           Network.HTTP.Types.Status (statusCode)
 
+import           Data.OpEnergy.API.V1.Positive (fromPositive)
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Data.OpEnergy.Account.API.V2.CreateNotificationRequest
-                 ( CreateNotificationRequest(..)
+                 ( CreateNotificationRequest(CreateNotificationRequest)
                  )
+import qualified Data.OpEnergy.Account.API.V2.CreateNotificationRequest
+                 as CNR
 import           Data.OpEnergy.Account.API.V2.NotificationInfo
                  ( NotificationInfo
                  )
@@ -58,12 +61,19 @@ import           Data.OpEnergy.Account.API.V2.CreateNotificationResult
                  )
 import qualified Data.OpEnergy.Account.Client as Client
 
+import           OpEnergy.Error
+                 ( CallstackError
+                 , accountServiceRefused
+                 , accountServiceUnavailable
+                 , describeError
+                 )
 import           OpEnergy.Offer.Server.V1.Class
                  ( AppT, State(..), runLogging
                  )
 import           OpEnergy.Offer.Server.V1.Config
                  ( configAccountServiceURL
                  , configInternalServiceSharedSecret
+                 , configNotifyTimeoutSecs
                  )
 import           OpEnergy.Offer.Server.V1.LiveEvent (notificationFor)
 import           OpEnergy.Offer.Server.V1.Offer
@@ -95,51 +105,48 @@ notify
   -> Maybe Text -- ^ link into the frontend, when there is somewhere to go
   -> Maybe Text -- ^ the record it is about, eg "contract:17"
   -> AppT m ()
-notify personUUIDV kindV titleV bodyV mlink mreference = do
-  State{ config = config } <- ask
+notify personUUID kind title body mlink mreference = do
+  State{ config = config, accountManager = manager } <- ask
   let url = configAccountServiceURL config
       secret = configInternalServiceSharedSecret config
+      notifyTimeoutMicroseconds =
+        fromPositive (configNotifyTimeoutSecs config) * 1000000
       request = CreateNotificationRequest
-        { personUUID = personUUIDV
-        , kind = kindV
-        , title = titleV
-        , body = bodyV
-        , link = mlink
-        , reference = mreference
+        { CNR.personUUID = personUUID
+        , CNR.kind = kind
+        , CNR.title = title
+        , CNR.body = body
+        , CNR.link = mlink
+        , CNR.reference = mreference
         }
-  -- bounded, because the callers are the scheduler's sweeps and they call
-  -- this inline, once per account, after the change it describes. The
-  -- client builds a connection of its own per call with the default
-  -- thirty second timeout, so an account service, which accepts
-  -- connections and does not answer, would hold a settlement sweep for
-  -- thirty seconds times every contract it settled -- and the expiries
-  -- behind it wait for that
   eresult <- liftIO $! E.handle onConnectException $ do
     mclientResult <- timeout notifyTimeoutMicroseconds
-      $ Client.withClientEither url
+      $ Client.withClientEitherManager manager url
           (Client.createNotification secret request)
     return $! case mclientResult of
-      Nothing -> Left "the account service did not answer in time"
+      Nothing -> Left $! accountServiceUnavailable
+        "the account service did not answer in time"
       Just eclientResult ->
-        either (Left . describeClientError) (Right . notification)
+        either (Left . classifyClientError) (Right . notification)
           eclientResult
   case eresult of
     -- announced on this service's websocket as well as written, so a
     -- client, which is connected, is shown it at once rather than at its
     -- next poll. The row announced is the one the account service stored
-    Right stored -> publishLiveEvent $! notificationFor personUUIDV stored
+    Right stored -> publishLiveEvent $! notificationFor personUUID stored
     Left err -> runLogging $ $(logError) $ Text.concat
       [ "V1.NotificationClient.notify: failed to notify "
-      , TE.decodeUtf8 (BS.fromShort (AccountAPI.unUUID personUUIDV))
+      , TE.decodeUtf8 (BS.fromShort (AccountAPI.unUUID personUUID))
       , " of "
-      , notificationKindToText kindV
-      , ": "
-      , err
+      , notificationKindToText kind
+      , describeError err
       ]
   where
     onConnectException
-      :: SomeException -> IO (Either Text NotificationInfo)
-    onConnectException err = return $! Left (describeException err)
+      :: SomeException -> IO (Either CallstackError NotificationInfo)
+    onConnectException _ = return $! Left
+      -- not the exception: it carries X-Internal-Service-Secret
+      (accountServiceUnavailable "could not reach the account service")
 
 -- | tells the given account about one of its offers.
 --
@@ -155,8 +162,8 @@ notifyAboutOffer
   -> Text -- ^ title
   -> Text -- ^ body
   -> AppT m ()
-notifyAboutOffer person offerId kindV titleV bodyV =
-  notify person kindV titleV bodyV
+notifyAboutOffer person offerId kind title body =
+  notify person kind title body
     (Just (offerLink offerId))
     (Just (offerReference offerId))
 
@@ -174,8 +181,8 @@ notifyAboutContract
   -> Text -- ^ title
   -> Text -- ^ body
   -> AppT m ()
-notifyAboutContract person offerId contractId kindV titleV bodyV =
-  notify person kindV titleV bodyV
+notifyAboutContract person offerId contractId kind title body =
+  notify person kind title body
     (Just (offerLink offerId))
     (Just (contractReference contractId))
 
@@ -194,46 +201,21 @@ whenCredited :: Applicative f => Either e a -> f () -> f ()
 whenCredited (Left _) _ = pure ()
 whenCredited (Right _) act = act
 
--- | how long one notification may take before it is given up on.
---
--- Short, and deliberately shorter than the client's own thirty seconds:
--- what waits behind it is the rest of a scheduler tick -- the other
--- settlements of the same sweep, and the expiries after them -- and none
--- of those should be held up by an account service, which is not
--- answering. A notification, which is given up on, is logged and lost,
--- which is the trade every notification here already makes: the thing it
--- describes has happened and can be read from what it happened to.
-notifyTimeoutMicroseconds :: Int
-notifyTimeoutMicroseconds = 5 * 1000000
-
--- | describes a failed call by its status alone.
---
--- Never the ClientError itself and never the exception. A
--- 'FailureResponse' carries the request it was made from, whose headers
--- carry X-Internal-Service-Secret -- the secret, which also authorises a
--- balance adjustment -- and showing either would write it into this
--- service's log. What is left is enough for the one thing this log line
--- is for: telling an account service, which refused, from one, which
--- could not be reached.
-describeClientError :: ClientError -> Text
-describeClientError (FailureResponse _ response) =
-  "the account service answered "
-  <> tshow (statusCode (responseStatusCode response))
-describeClientError (DecodeFailure _ _) =
-  "the account service's answer could not be read"
-describeClientError (UnsupportedContentType _ _) =
-  "the account service answered in an unexpected format"
-describeClientError (InvalidContentTypeHeader _) =
-  "the account service answered in an unexpected format"
-describeClientError (ConnectionError _) =
-  "could not reach the account service"
-
--- | describes an exception from a call without repeating it.
---
--- An exception thrown out of a client call carries the request too --
--- http-client's own exceptions hold it -- so nothing of the exception is
--- written. What it would add is the reason the connection failed, and a
--- notification, which did not reach the account service, is already the
--- whole of what this log line has to say.
-describeException :: SomeException -> Text
-describeException _ = "could not reach the account service"
+-- | the typed error of a failed call. Refused only where the account
+-- service answered, as that is the one case, which says the notification
+-- was not written. Never the ClientError itself: it carries the request,
+-- whose headers carry X-Internal-Service-Secret
+classifyClientError :: ClientError -> CallstackError
+classifyClientError (FailureResponse _ response) =
+  accountServiceRefused $ "the account service answered "
+    <> tshow (statusCode (responseStatusCode response))
+classifyClientError (DecodeFailure _ _) =
+  accountServiceUnavailable "the account service's answer could not be read"
+classifyClientError (UnsupportedContentType _ _) =
+  accountServiceUnavailable
+    "the account service answered in an unexpected format"
+classifyClientError (InvalidContentTypeHeader _) =
+  accountServiceUnavailable
+    "the account service answered in an unexpected format"
+classifyClientError (ConnectionError _) =
+  accountServiceUnavailable "could not reach the account service"

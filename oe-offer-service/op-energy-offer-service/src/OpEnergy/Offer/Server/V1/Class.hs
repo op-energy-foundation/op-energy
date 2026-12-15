@@ -38,7 +38,8 @@ import           OpEnergy.Offer.Server.V1.LiveEvent (LiveEvent)
 import           Telegram.Client
                  ( newTelegramManager
                  )
-import           Network.HTTP.Client (Manager)
+import           Network.HTTP.Client (Manager, newManager)
+import           Network.HTTP.Client.TLS (tlsManagerSettings)
 
 instance MonadMonitor Handler where
   doIO = liftIO
@@ -88,6 +89,8 @@ data State = State
     -- ^ the connection manager every telegram call shares. Built here even
     -- where no telegram group is configured, as it costs nothing unused
     -- and saves every call site having to ask whether there is one
+  , accountManager :: Manager
+    -- ^ the connection manager every call to the account service shares
   , callStack :: Text
   }
 
@@ -106,6 +109,7 @@ defaultState config metrics logFunc offerDBPool = do
   telegramChatOrderV <- liftIO $ TMVar.newTMVarIO ()
   telegramManagerV <- liftIO $ newTelegramManager
     (fromPositive (configTelegramPollTimeoutSecs config))
+  accountManagerV <- liftIO $ newManager tlsManagerSettings
   return $ State
     { config = config
     , offerDBPool = offerDBPool
@@ -119,6 +123,7 @@ defaultState config metrics logFunc offerDBPool = do
     , liveEventOrder = liveEventOrderV
     , telegramChatOrder = telegramChatOrderV
     , telegramManager = telegramManagerV
+    , accountManager = accountManagerV
     , callStack = ""
     }
 

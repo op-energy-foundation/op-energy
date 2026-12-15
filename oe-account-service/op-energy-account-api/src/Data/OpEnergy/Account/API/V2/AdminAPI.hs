@@ -19,6 +19,9 @@ import           Data.OpEnergy.Account.API.V1.Account
 import           Data.OpEnergy.Account.API.V1.UUID
                  ( UUID
                  )
+import           Data.OpEnergy.Account.API.V2.BanUserRequest
+                 ( BanUserRequest
+                 )
 import           Data.OpEnergy.Account.API.V2.BanUserResult
                  ( BanUserResult
                  )
@@ -44,5 +47,11 @@ type AdminAPI
                    \stay staked, so a banned account can still be matched \
                    \against and still settles. Cancelling and refunding \
                    \them is not built. \
-                   \Refused with 403 unless the caller is a moderator."
+                   \The body carries the moderator's comment, which is \
+                   \recorded in the moderation log beside the ban; send \
+                   \{} to ban without one. \
+                   \Refused with 400 if the comment is longer than 500 \
+                   \characters, and with 403 unless the caller is a \
+                   \moderator."
+    :> ReqBody '[JSON] BanUserRequest
     :> Post '[JSON] BanUserResult

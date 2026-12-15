@@ -56,4 +56,4 @@ whoami token =
     (apiModelUUIDPerson $ personUuid person)
     (personDisplayName person)
     (personBalance person)
-    (personRole person)
+    (Just (personRole person))

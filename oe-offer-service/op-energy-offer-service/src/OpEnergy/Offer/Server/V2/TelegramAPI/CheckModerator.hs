@@ -43,9 +43,9 @@ checkModerator
   => AccountAPI.AccountToken
   -> ExceptT CallstackError (AppT m) (AccountAPI.UUID AccountAPI.Person)
 checkModerator token = do
-  (AccountV2.WhoAmIResult personUUIDV _displayName _balance role') <-
+  (AccountV2.WhoAmIResult personUUIDV _displayName _balance mrole) <-
     ExceptT $ AccountClient.verifyAccountToken token
-  unless (isModerator role') $ throwE notAModerator
+  unless (maybe False isModerator mrole) $ throwE notAModerator
   return $! personUUIDV
 
 -- | the caller's account and the name it currently goes by.
@@ -64,6 +64,6 @@ whoIsCalling
   -> ExceptT CallstackError (AppT m)
        (AccountAPI.UUID AccountAPI.Person, AccountAPI.DisplayName)
 whoIsCalling token = do
-  (AccountV2.WhoAmIResult personUUIDV displayNameV _balance _role) <-
+  (AccountV2.WhoAmIResult personUUIDV displayNameV _balance _mrole) <-
     ExceptT $ AccountClient.verifyAccountToken token
   return (personUUIDV, displayNameV)
