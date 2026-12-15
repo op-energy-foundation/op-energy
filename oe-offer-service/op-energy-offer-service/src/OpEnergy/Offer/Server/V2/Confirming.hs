@@ -23,7 +23,7 @@ module OpEnergy.Offer.Server.V2.Confirming
 import           Control.Monad(forM, when)
 import           Control.Monad.IO.Class(liftIO, MonadIO)
 import           Control.Monad.Trans(lift)
-import           Control.Monad.Trans.Except(ExceptT(..))
+import           Control.Monad.Trans.Except(ExceptT(..), throwE)
 import qualified Data.Text as Text
 
 import           Database.Persist.Postgresql
@@ -58,12 +58,6 @@ import           OpEnergy.Offer.Server.V1.Time(getCurrentTimeDB)
 --
 -- Answers how many contracts were told about by this call.
 --
--- A failure of the query, which looks for them, is returned rather than
--- counted as nothing to do: the sweep runs again on the next tick either
--- way, but the scheduler is told the difference between a tick, which
--- found no contract starting to confirm, and a tick, which could not
--- look.
---
 -- A contract is claimed before it is told about, not after, so a tick,
 -- which overlaps the one before it, finds nothing left to claim rather
 -- than telling both accounts a second time. The cost of that order is
@@ -95,10 +89,11 @@ notifyConfirmingContracts tipHeight =
     -- the unclaimed state, so of two ticks reaching the same contract
     -- only one changes a row and only that one tells anybody
     --
-    -- A failed claim is read as "not claimed" and the sweep carries on
-    -- with the contracts after it, as one contract, which could not be
-    -- claimed, is no reason to tell nobody about the rest.
-    -- withDBTransaction has logged it
+    -- A failed claim does not stop the sweep: one contract, which could
+    -- not be claimed, is no reason to tell nobody about the rest, so the
+    -- failure is carried to the end and the contracts after it are still
+    -- claimed and told. What it must not do is vanish -- see
+    -- 'countClaimed'
     eclaimed <- lift $ withDBTransaction "claimConfirming"
       ( updateWhereCount
         [ ContractId ==. contractId
@@ -110,11 +105,23 @@ notifyConfirmingContracts tipHeight =
         ]
         [ ContractConfirmingNotifiedAt =. Just now ]
       )
-    let claimed = either (const 0) id eclaimed
-    when (claimed == 1)
-      $ lift $ notifyConfirming tipHeight contractId contractVal
-    return (claimed == 1)
-  return $! length (filter id results)
+    case eclaimed of
+      Left err -> return (Left err)
+      Right claimed -> do
+        when (claimed == 1)
+          $ lift $ notifyConfirming tipHeight contractId contractVal
+        return (Right (claimed == 1))
+  either throwE return $! countClaimed results
+
+-- | how many contracts a sweep claimed, or the first failure it met.
+--
+-- A claim, which returned 0, is not a failure: the contract settled, or
+-- another tick claimed it, in between the select and the update. A claim,
+-- which could not be made at all, is, and counting it as "not claimed"
+-- would leave the caller unable to tell a sweep, which claimed nothing,
+-- from a tick with nothing to claim
+countClaimed :: [Either CallstackError Bool] -> Either CallstackError Int
+countClaimed results = fmap (length . filter id) $! sequence results
 
 -- | tells both accounts of one contract that its target block was mined.
 --
