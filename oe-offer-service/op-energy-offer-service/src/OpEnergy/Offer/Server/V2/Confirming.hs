@@ -89,11 +89,6 @@ notifyConfirmingContracts tipHeight =
     -- the unclaimed state, so of two ticks reaching the same contract
     -- only one changes a row and only that one tells anybody
     --
-    -- A failed claim does not stop the sweep: one contract, which could
-    -- not be claimed, is no reason to tell nobody about the rest, so the
-    -- failure is carried to the end and the contracts after it are still
-    -- claimed and told. What it must not do is vanish -- see
-    -- 'countClaimed'
     eclaimed <- lift $ withDBTransaction "claimConfirming"
       ( updateWhereCount
         [ ContractId ==. contractId
@@ -105,21 +100,13 @@ notifyConfirmingContracts tipHeight =
         ]
         [ ContractConfirmingNotifiedAt =. Just now ]
       )
-    case eclaimed of
-      Left err -> return (Left err)
-      Right claimed -> do
-        when (claimed == 1)
-          $ lift $ notifyConfirming tipHeight contractId contractVal
-        return (Right (claimed == 1))
+    forM eclaimed $ \claimed -> do
+      when (claimed == 1)
+        $ lift $ notifyConfirming tipHeight contractId contractVal
+      return (claimed == 1)
   either throwE return $! countClaimed results
 
--- | how many contracts a sweep claimed, or the first failure it met.
---
--- A claim, which returned 0, is not a failure: the contract settled, or
--- another tick claimed it, in between the select and the update. A claim,
--- which could not be made at all, is, and counting it as "not claimed"
--- would leave the caller unable to tell a sweep, which claimed nothing,
--- from a tick with nothing to claim
+-- | how many contracts a sweep claimed, or the first failure it met
 countClaimed :: [Either CallstackError Bool] -> Either CallstackError Int
 countClaimed results = fmap (length . filter id) $! sequence results
 

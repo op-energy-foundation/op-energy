@@ -130,11 +130,11 @@ schedulerMainLoop = do
       -- than announced as confirming and settled in the same breath
       econfirmingCount <- Confirming.notifyConfirmingContracts tip
       case econfirmingCount of
-        -- as with the sweeps above: the tick is over either way and the
-        -- next one runs this sweep again
         Left err -> runLogging $ $(logError)
           ( "schedulerMainLoop: the confirming sweep failed at tip "
-          <> tshow tip <> ", the next tick runs it again: "
+          <> tshow tip
+          <> ", after telling an unreported number of contracts; the next "
+          <> "tick runs it again for the rest: "
           <> describeError err
           )
         Right confirmingCount
