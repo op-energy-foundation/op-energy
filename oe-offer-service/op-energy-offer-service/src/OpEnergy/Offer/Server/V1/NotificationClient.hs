@@ -41,12 +41,14 @@ import           Servant.Client
 import           Servant.Client.Core (responseStatusCode)
 import           Network.HTTP.Types.Status (statusCode)
 
-import           Data.OpEnergy.API.V1.Positive(fromPositive)
+import           Data.OpEnergy.API.V1.Positive (fromPositive)
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Data.OpEnergy.Account.API.V2.CreateNotificationRequest
-                 ( CreateNotificationRequest(..)
+                 ( CreateNotificationRequest(CreateNotificationRequest)
                  )
+import qualified Data.OpEnergy.Account.API.V2.CreateNotificationRequest
+                 as CNR
 import           Data.OpEnergy.Account.API.V2.NotificationInfo
                  ( NotificationInfo
                  )
@@ -97,19 +99,19 @@ notify
   -> Maybe Text -- ^ link into the frontend, when there is somewhere to go
   -> Maybe Text -- ^ the record it is about, eg "contract:17"
   -> AppT m ()
-notify personUUIDV kindV titleV bodyV mlink mreference = do
+notify personUUID kind title body mlink mreference = do
   State{ config = config } <- ask
   let url = configAccountServiceURL config
       secret = configInternalServiceSharedSecret config
       notifyTimeoutMicroseconds =
         fromPositive (configNotifyTimeoutSecs config) * 1000000
       request = CreateNotificationRequest
-        { personUUID = personUUIDV
-        , kind = kindV
-        , title = titleV
-        , body = bodyV
-        , link = mlink
-        , reference = mreference
+        { CNR.personUUID = personUUID
+        , CNR.kind = kind
+        , CNR.title = title
+        , CNR.body = body
+        , CNR.link = mlink
+        , CNR.reference = mreference
         }
   -- bounded, because the callers are the scheduler's sweeps and they call
   -- this inline, once per account, after the change it describes. The
@@ -132,12 +134,12 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
     -- announced on this service's websocket as well as written, so a
     -- client, which is connected, is shown it at once rather than at its
     -- next poll. The row announced is the one the account service stored
-    Right stored -> publishLiveEvent $! notificationFor personUUIDV stored
+    Right stored -> publishLiveEvent $! notificationFor personUUID stored
     Left err -> runLogging $ $(logError) $ Text.concat
       [ "V1.NotificationClient.notify: failed to notify "
-      , TE.decodeUtf8 (BS.fromShort (AccountAPI.unUUID personUUIDV))
+      , TE.decodeUtf8 (BS.fromShort (AccountAPI.unUUID personUUID))
       , " of "
-      , notificationKindToText kindV
+      , notificationKindToText kind
       , ": "
       , err
       ]
@@ -160,8 +162,8 @@ notifyAboutOffer
   -> Text -- ^ title
   -> Text -- ^ body
   -> AppT m ()
-notifyAboutOffer person offerId kindV titleV bodyV =
-  notify person kindV titleV bodyV
+notifyAboutOffer person offerId kind title body =
+  notify person kind title body
     (Just (offerLink offerId))
     (Just (offerReference offerId))
 
@@ -179,8 +181,8 @@ notifyAboutContract
   -> Text -- ^ title
   -> Text -- ^ body
   -> AppT m ()
-notifyAboutContract person offerId contractId kindV titleV bodyV =
-  notify person kindV titleV bodyV
+notifyAboutContract person offerId contractId kind title body =
+  notify person kind title body
     (Just (offerLink offerId))
     (Just (contractReference contractId))
 
