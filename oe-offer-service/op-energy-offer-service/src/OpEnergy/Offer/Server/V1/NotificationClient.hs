@@ -41,6 +41,7 @@ import           Servant.Client
 import           Servant.Client.Core (responseStatusCode)
 import           Network.HTTP.Types.Status (statusCode)
 
+import           Data.OpEnergy.API.V1.Positive(fromPositive)
 import qualified Data.OpEnergy.Account.API.V1.Account as AccountAPI
 import qualified Data.OpEnergy.Account.API.V1.UUID as AccountAPI
 import           Data.OpEnergy.Account.API.V2.CreateNotificationRequest
@@ -64,6 +65,7 @@ import           OpEnergy.Offer.Server.V1.Class
 import           OpEnergy.Offer.Server.V1.Config
                  ( configAccountServiceURL
                  , configInternalServiceSharedSecret
+                 , configNotifyTimeoutSecs
                  )
 import           OpEnergy.Offer.Server.V1.LiveEvent (notificationFor)
 import           OpEnergy.Offer.Server.V1.Offer
@@ -99,6 +101,8 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
   State{ config = config } <- ask
   let url = configAccountServiceURL config
       secret = configInternalServiceSharedSecret config
+      notifyTimeoutMicroseconds =
+        fromPositive (configNotifyTimeoutSecs config) * 1000000
       request = CreateNotificationRequest
         { personUUID = personUUIDV
         , kind = kindV
@@ -113,7 +117,8 @@ notify personUUIDV kindV titleV bodyV mlink mreference = do
   -- thirty second timeout, so an account service, which accepts
   -- connections and does not answer, would hold a settlement sweep for
   -- thirty seconds times every contract it settled -- and the expiries
-  -- behind it wait for that
+  -- behind it wait for that. Which is also why NOTIFY_TIMEOUT_SECS above
+  -- thirty does nothing: that timeout fires first
   eresult <- liftIO $! E.handle onConnectException $ do
     mclientResult <- timeout notifyTimeoutMicroseconds
       $ Client.withClientEither url
@@ -193,18 +198,6 @@ notifyAboutContract person offerId contractId kindV titleV bodyV =
 whenCredited :: Applicative f => Either e a -> f () -> f ()
 whenCredited (Left _) _ = pure ()
 whenCredited (Right _) act = act
-
--- | how long one notification may take before it is given up on.
---
--- Short, and deliberately shorter than the client's own thirty seconds:
--- what waits behind it is the rest of a scheduler tick -- the other
--- settlements of the same sweep, and the expiries after them -- and none
--- of those should be held up by an account service, which is not
--- answering. A notification, which is given up on, is logged and lost,
--- which is the trade every notification here already makes: the thing it
--- describes has happened and can be read from what it happened to.
-notifyTimeoutMicroseconds :: Int
-notifyTimeoutMicroseconds = 5 * 1000000
 
 -- | describes a failed call by its status alone.
 --
