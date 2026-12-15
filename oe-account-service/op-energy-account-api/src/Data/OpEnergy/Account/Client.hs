@@ -15,6 +15,7 @@ module Data.OpEnergy.Account.Client
   , creditBalance
   , createNotification
   , withClientEither
+  , withClientEitherManager
   , withClient
   ) where
 
@@ -89,14 +90,29 @@ createNotification
 createNotification = client (Proxy :: Proxy CreateNotificationClientAPI)
 
 -- | performs one API call against the account service within its own fresh
--- client environment.
+-- client environment. A connection of its own per call: use
+-- 'withClientEitherManager' where there is a manager to share.
 -- returns:
 --   - Left ClientError - in case of failure
 --   - Right result - in case of success
 withClientEither :: BaseUrl -> ClientM a -> IO (Either ClientError a)
 withClientEither url foo = do
-  env <- mkClientEnv <$> newManager tlsManagerSettings <*> pure url
-  runClientM foo env
+  manager <- newManager tlsManagerSettings
+  withClientEitherManager manager url foo
+
+-- | performs one API call against the account service over the given
+-- connection manager, which the caller shares between its calls.
+--
+-- Example:
+--
+-- > withClientEitherManager accountManager url (getWhoAmI token)
+withClientEitherManager
+  :: Manager
+  -> BaseUrl
+  -> ClientM a
+  -> IO (Either ClientError a)
+withClientEitherManager manager url foo =
+  runClientM foo (mkClientEnv manager url)
 
 -- | performs one API call against the account service within its own fresh
 -- client environment.

@@ -129,15 +129,8 @@ data Config = Config
     -- connection of a client open through proxies
   , configNotifyTimeoutSecs :: Positive Int
     -- ^ how long one notification to the account service is waited for
-    -- before it is given up on and logged. The scheduler's sweeps send
-    -- these inline, once per account, so the rest of a tick -- the other
-    -- settlements of the same sweep, and the expiries after them -- waits
-    -- behind each one, and none of that should be held up by an account
-    -- service, which is not answering.
-    --
-    -- Above thirty this has no effect: the notification client builds a
-    -- connection per call with a thirty second timeout of its own, and
-    -- whichever is shorter fires first
+    -- before it is given up on and logged. Above thirty it has no effect:
+    -- the shared manager's own response timeout fires first
   }
   deriving Show
 instance FromJSON Config where

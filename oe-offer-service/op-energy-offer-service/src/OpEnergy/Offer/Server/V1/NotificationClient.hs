@@ -61,6 +61,12 @@ import           Data.OpEnergy.Account.API.V2.CreateNotificationResult
                  )
 import qualified Data.OpEnergy.Account.Client as Client
 
+import           OpEnergy.Error
+                 ( CallstackError
+                 , accountServiceRefused
+                 , accountServiceUnavailable
+                 , describeError
+                 )
 import           OpEnergy.Offer.Server.V1.Class
                  ( AppT, State(..), runLogging
                  )
@@ -100,7 +106,7 @@ notify
   -> Maybe Text -- ^ the record it is about, eg "contract:17"
   -> AppT m ()
 notify personUUID kind title body mlink mreference = do
-  State{ config = config } <- ask
+  State{ config = config, accountManager = manager } <- ask
   let url = configAccountServiceURL config
       secret = configInternalServiceSharedSecret config
       notifyTimeoutMicroseconds =
@@ -113,22 +119,15 @@ notify personUUID kind title body mlink mreference = do
         , CNR.link = mlink
         , CNR.reference = mreference
         }
-  -- bounded, because the callers are the scheduler's sweeps and they call
-  -- this inline, once per account, after the change it describes. The
-  -- client builds a connection of its own per call with the default
-  -- thirty second timeout, so an account service, which accepts
-  -- connections and does not answer, would hold a settlement sweep for
-  -- thirty seconds times every contract it settled -- and the expiries
-  -- behind it wait for that. Which is also why NOTIFY_TIMEOUT_SECS above
-  -- thirty does nothing: that timeout fires first
   eresult <- liftIO $! E.handle onConnectException $ do
     mclientResult <- timeout notifyTimeoutMicroseconds
-      $ Client.withClientEither url
+      $ Client.withClientEitherManager manager url
           (Client.createNotification secret request)
     return $! case mclientResult of
-      Nothing -> Left "the account service did not answer in time"
+      Nothing -> Left $! accountServiceUnavailable
+        "the account service did not answer in time"
       Just eclientResult ->
-        either (Left . describeClientError) (Right . notification)
+        either (Left . classifyClientError) (Right . notification)
           eclientResult
   case eresult of
     -- announced on this service's websocket as well as written, so a
@@ -140,13 +139,14 @@ notify personUUID kind title body mlink mreference = do
       , TE.decodeUtf8 (BS.fromShort (AccountAPI.unUUID personUUID))
       , " of "
       , notificationKindToText kind
-      , ": "
-      , err
+      , describeError err
       ]
   where
     onConnectException
-      :: SomeException -> IO (Either Text NotificationInfo)
-    onConnectException err = return $! Left (describeException err)
+      :: SomeException -> IO (Either CallstackError NotificationInfo)
+    onConnectException _ = return $! Left
+      -- not the exception: it carries X-Internal-Service-Secret
+      (accountServiceUnavailable "could not reach the account service")
 
 -- | tells the given account about one of its offers.
 --
@@ -201,34 +201,21 @@ whenCredited :: Applicative f => Either e a -> f () -> f ()
 whenCredited (Left _) _ = pure ()
 whenCredited (Right _) act = act
 
--- | describes a failed call by its status alone.
---
--- Never the ClientError itself and never the exception. A
--- 'FailureResponse' carries the request it was made from, whose headers
--- carry X-Internal-Service-Secret -- the secret, which also authorises a
--- balance adjustment -- and showing either would write it into this
--- service's log. What is left is enough for the one thing this log line
--- is for: telling an account service, which refused, from one, which
--- could not be reached.
-describeClientError :: ClientError -> Text
-describeClientError (FailureResponse _ response) =
-  "the account service answered "
-  <> tshow (statusCode (responseStatusCode response))
-describeClientError (DecodeFailure _ _) =
-  "the account service's answer could not be read"
-describeClientError (UnsupportedContentType _ _) =
-  "the account service answered in an unexpected format"
-describeClientError (InvalidContentTypeHeader _) =
-  "the account service answered in an unexpected format"
-describeClientError (ConnectionError _) =
-  "could not reach the account service"
-
--- | describes an exception from a call without repeating it.
---
--- An exception thrown out of a client call carries the request too --
--- http-client's own exceptions hold it -- so nothing of the exception is
--- written. What it would add is the reason the connection failed, and a
--- notification, which did not reach the account service, is already the
--- whole of what this log line has to say.
-describeException :: SomeException -> Text
-describeException _ = "could not reach the account service"
+-- | the typed error of a failed call. Refused only where the account
+-- service answered, as that is the one case, which says the notification
+-- was not written. Never the ClientError itself: it carries the request,
+-- whose headers carry X-Internal-Service-Secret
+classifyClientError :: ClientError -> CallstackError
+classifyClientError (FailureResponse _ response) =
+  accountServiceRefused $ "the account service answered "
+    <> tshow (statusCode (responseStatusCode response))
+classifyClientError (DecodeFailure _ _) =
+  accountServiceUnavailable "the account service's answer could not be read"
+classifyClientError (UnsupportedContentType _ _) =
+  accountServiceUnavailable
+    "the account service answered in an unexpected format"
+classifyClientError (InvalidContentTypeHeader _) =
+  accountServiceUnavailable
+    "the account service answered in an unexpected format"
+classifyClientError (ConnectionError _) =
+  accountServiceUnavailable "could not reach the account service"

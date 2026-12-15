@@ -40,10 +40,14 @@ import           OpEnergy.Error
 
 verifyAccountToken :: (MonadIO m) => AccountAPI.AccountToken -> AppT m (Either CallstackError WhoAmIResult)
 verifyAccountToken token = do
-  State{ config = config, metrics = MetricsState{ accountVerifyToken = hist } } <- ask
+  State{ config = config
+       , accountManager = manager
+       , metrics = MetricsState{ accountVerifyToken = hist }
+       } <- ask
   let url = configAccountServiceURL config
   liftIO $! P.observeDuration hist $! E.handle onConnectException $ do
-    eclientResult <- Client.withClientEither url (Client.getWhoAmI token)
+    eclientResult <- Client.withClientEitherManager manager url
+      (Client.getWhoAmI token)
     return $! either classifyWhoAmI Right eclientResult
   where
     classifyWhoAmI :: ClientError -> Either CallstackError WhoAmIResult
@@ -112,7 +116,7 @@ adjustBalance
   -- ^ what it relates to, eg @"offer:42"@, where there is one
   -> AppT m (Either CallstackError Sats)
 adjustBalance clientCall classify personUUID amountSats reason reference = do
-  State{ config = config } <- ask
+  State{ config = config, accountManager = manager } <- ask
   let url = configAccountServiceURL config
       secret = configInternalServiceSharedSecret config
       -- this service names the record itself, so the reference is built
@@ -121,7 +125,8 @@ adjustBalance clientCall classify personUUID amountSats reason reference = do
       request = BalanceAdjustRequest personUUID amountSats
                   (Just reason) (fmap LedgerReference reference)
   liftIO $! E.handle onConnectException $ do
-    eclientResult <- Client.withClientEither url (clientCall secret request)
+    eclientResult <- Client.withClientEitherManager manager url
+      (clientCall secret request)
     return $! either (Left . classify) (Right . (\(BalanceAdjustResult b) -> b)) eclientResult
 
 onConnectException :: SomeException -> IO (Either CallstackError a)
