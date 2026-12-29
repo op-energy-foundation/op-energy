@@ -423,7 +423,7 @@ everifyWalletConfig config
           \reading paths would then hold a key, which spends the wallet, \
           \and the separation LNBits offers would be given up"
       , require (urlCarriesKeysSafely (configLNBitsURL config))
-          "LNBITS_API_URL must be https, unless it names a loopback host: \
+          "LNBITS_API_URL must be https, unless it names a loopback or a LAN host: \
           \the API keys travel in every request, so a plain-text hop \
           \hands the wallet to anyone on the path"
       ]
@@ -437,13 +437,24 @@ everifyWalletConfig config
           percent = toInteger (configWalletFeeReservePercent config)
       in amount + ((amount * percent + 99) `div` 100)
            <= toInteger (unSats maxStorableSats)
+    -- yes, limited to 10.0.0.0/8 for now for simplicity purpose
+    is10LANSubnet host = case T.splitOn "." host of
+      [ a, b, c, d ] | a == "10" -> all isDecimalOctet [b, c, d]
+      _ -> False
+      where
+        isDecimalOctet t =
+          not (T.null t)
+            && T.length t <= 3
+            && T.all (\ch -> ch >= '0' && ch <= '9') t
+            && (T.head t /= '0' || t == "0")
+            && (read (T.unpack t) :: Int) <= 255
     -- an API key is sent as a header on every call, so the hop has to be
     -- encrypted. A loopback address never leaves the machine, which is how
     -- an instance on the same host is reached
     urlCarriesKeysSafely url = case baseUrlScheme url of
       Https -> True
-      Http -> List.elem (baseUrlHost url)
-        [ "127.0.0.1", "::1", "localhost" ]
+      Http -> List.elem (baseUrlHost url) [ "127.0.0.1", "::1", "localhost" ]
+           || is10LANSubnet (T.pack $ baseUrlHost url) -- local subnets are controlled by us
     require holds message = if holds then Nothing else Just message
 
 getConfigFromEnvironment :: IO Config
